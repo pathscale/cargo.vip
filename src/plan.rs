@@ -501,11 +501,14 @@ fn topo_closure(root: usize, graph: &SerializedUnitGraph) -> Vec<usize> {
 }
 
 fn build_language_roots(
+    root_unit: &SerializedUnit,
     bootstrap_dir: &Path,
     closure: &[usize],
     graph: &SerializedUnitGraph,
     host: &str,
 ) -> Result<(Vec<Value>, HashSet<usize>)> {
+    let (root_role, root_triple) = unit_role_and_triple(root_unit, host);
+    let root_panic = effective_panic_strategy(root_unit);
     let mut roots = Vec::new();
     let mut language_units = HashSet::new();
     for language_name in ["core", "alloc"] {
@@ -517,6 +520,8 @@ fn build_language_roots(
             let unit = &graph.units[index];
             target_kind_str(&unit.target) == "library"
                 && crate_name(&unit.target) == language_name
+                && unit_role_and_triple(unit, host) == (root_role, root_triple.clone())
+                && effective_panic_strategy(unit) == root_panic
                 && unit
                     .target
                     .src_path
@@ -612,9 +617,17 @@ fn emit_source_graphs(
             .get(root_idx)
             .with_context(|| format!("root unit index {root_idx} out of bounds"))?;
         let root_key = unit_key(root_idx);
+        if roots.len() > 1 && target_kind_str(&root_unit.target) == "proc-macro" {
+            let root_pkg = parse_pkg_id(&root_unit.pkg_id)?;
+            println!(
+                "SOURCE-GRAPH-SKIPPED root={root_key} package={} reason=proc-macro-unit",
+                root_pkg.name
+            );
+            continue;
+        }
         let closure = topo_closure(root_idx, graph);
         let (language_roots, language_units) =
-            build_language_roots(bootstrap_dir, &closure, graph, host)?;
+            build_language_roots(root_unit, bootstrap_dir, &closure, graph, host)?;
         if language_units.contains(&root_idx) {
             let root_pkg = parse_pkg_id(&root_unit.pkg_id)?;
             println!(
