@@ -630,6 +630,9 @@ fn emit_source_graphs(
 
         for &unit_idx in &closure {
             let unit = &graph.units[unit_idx];
+            if unit.mode == "run-custom-build" {
+                continue;
+            }
             let key = unit_key(unit_idx);
             let (role, triple) = unit_role_and_triple(unit, host);
             let pkg = parse_pkg_id(&unit.pkg_id)?;
@@ -693,16 +696,40 @@ fn emit_source_graphs(
                 let dep_unit = graph.units.get(dep.index).with_context(|| {
                     format!("dependency unit index {} out of bounds", dep.index)
                 })?;
-                if dep_unit.mode == "run-custom-build" && unit.mode != "run-custom-build" {
+                if dep_unit.mode == "run-custom-build" {
+                    for build_dep in &dep_unit.dependencies {
+                        if language_units.contains(&build_dep.index) {
+                            continue;
+                        }
+                        let build_unit = graph.units.get(build_dep.index).with_context(|| {
+                            format!("dependency unit index {} out of bounds", build_dep.index)
+                        })?;
+                        if build_unit.mode == "build"
+                            && target_kind_str(&build_unit.target) == "build-script"
+                        {
+                            edges_json.push(json!({
+                                "from": key,
+                                "extern_name": dep.extern_crate_name,
+                                "to": unit_key(build_dep.index),
+                                "kind": "build",
+                                "role": "host"
+                            }));
+                        }
+                    }
                     continue;
                 }
                 let (dep_role, _) = unit_role_and_triple(dep_unit, host);
+                let (edge_kind, edge_role) = if target_kind_str(&dep_unit.target) == "proc-macro" {
+                    ("proc-macro", "host")
+                } else {
+                    ("rust", dep_role)
+                };
                 edges_json.push(json!({
                     "from": key,
                     "extern_name": dep.extern_crate_name,
                     "to": unit_key(dep.index),
-                    "kind": "rust",
-                    "role": dep_role
+                    "kind": edge_kind,
+                    "role": edge_role
                 }));
             }
         }
