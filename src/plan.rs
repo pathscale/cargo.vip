@@ -68,6 +68,7 @@ struct SerializedUnitDep {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PackageCoords {
+    pub(super) namespace: String,
     pub(super) name: String,
     pub(super) version: String,
 }
@@ -343,12 +344,18 @@ pub(super) fn parse_pkg_id(pkg_id: &str) -> Result<PackageCoords> {
     let (location, fragment) = pkg_id
         .split_once('#')
         .with_context(|| format!("unexpected Cargo PackageIdSpec `{pkg_id}`"))?;
+    let namespace = if location.starts_with("registry+") {
+        "crates.io".to_owned()
+    } else {
+        location.to_owned()
+    };
     if let Some((name, version)) = fragment.split_once('@') {
         ensure!(
             !name.is_empty() && !version.is_empty(),
             "malformed Cargo PackageIdSpec `{pkg_id}`"
         );
         return Ok(PackageCoords {
+            namespace,
             name: name.to_owned(),
             version: version.to_owned(),
         });
@@ -364,6 +371,7 @@ pub(super) fn parse_pkg_id(pkg_id: &str) -> Result<PackageCoords> {
         "missing package version in Cargo PackageIdSpec `{pkg_id}`"
     );
     Ok(PackageCoords {
+        namespace,
         name: name.to_owned(),
         version: fragment.to_owned(),
     })
@@ -626,7 +634,7 @@ fn emit_source_graphs(
             continue;
         }
         let closure = topo_closure(root_idx, graph);
-        let (language_roots, language_units) =
+        let (mut language_roots, language_units) =
             build_language_roots(root_unit, bootstrap_dir, &closure, graph, host)?;
         if language_units.contains(&root_idx) {
             let root_pkg = parse_pkg_id(&root_unit.pkg_id)?;
@@ -668,7 +676,7 @@ fn emit_source_graphs(
             let projected = json!({
                 "key": key,
                 "identity": {
-                    "package_namespace": "crates.io",
+                    "package_namespace": pkg.namespace,
                     "package_name": pkg.name,
                     "package_version": pkg.version,
                     "crate_name": crate_name(&unit.target),
@@ -744,6 +752,344 @@ fn emit_source_graphs(
                     "kind": edge_kind,
                     "role": edge_role
                 }));
+            }
+        }
+
+        let core_lib = bootstrap_dir.join("core/src/lib.rs");
+        let alloc_lib = bootstrap_dir.join("alloc/src/lib.rs");
+        if language_roots.is_empty() && core_lib.is_file() && alloc_lib.is_file() {
+            let (root_role, root_triple) = unit_role_and_triple(root_unit, host);
+            let root_panic = effective_panic_strategy(root_unit);
+            let rustflags: Vec<String> = if root_panic == "abort" {
+                vec!["-Cpanic=abort".to_owned()]
+            } else {
+                Vec::new()
+            };
+
+            language_roots.push(json!({
+                "crate": "core",
+                "crate_root": core_lib.display().to_string(),
+                "edition": "2024",
+                "panic_strategy": root_panic,
+                "target_triple": root_triple,
+                "cfg": []
+            }));
+            language_roots.push(json!({
+                "crate": "alloc",
+                "crate_root": alloc_lib.display().to_string(),
+                "edition": "2024",
+                "panic_strategy": root_panic,
+                "target_triple": root_triple,
+                "cfg": []
+            }));
+
+            let make_sysroot_unit = |key: &str,
+                                     pkg_name: &str,
+                                     crate_name: &str,
+                                     crate_root: &Path,
+                                     role: &str,
+                                     triple: &str,
+                                     features: Vec<&str>,
+                                     cfg: Vec<&str>| {
+                json!({
+                    "key": key,
+                    "identity": {
+                        "package_namespace": "ps-rust-stdlib",
+                        "package_name": pkg_name,
+                        "package_version": "0.0.0",
+                        "crate_name": crate_name,
+                        "logical_target": pkg_name,
+                        "logical_root": pkg_name,
+                        "kind": "library",
+                        "role": role,
+                        "target_triple": triple,
+                        "edition": "2024",
+                        "panic_strategy": root_panic,
+                        "features": features,
+                        "cfg": cfg
+                    },
+                    "crate_root": crate_root.display().to_string(),
+                    "generator": "none",
+                    "semantics": {
+                        "debug_assertions": root_unit.profile.debug_assertions,
+                        "overflow_checks": root_unit.profile.overflow_checks,
+                        "rustflags": rustflags.clone()
+                    }
+                })
+            };
+
+            units_json.push(make_sysroot_unit(
+                "sysroot-core",
+                "core",
+                "core",
+                &core_lib,
+                root_role,
+                &root_triple,
+                vec![],
+                vec![],
+            ));
+            units_json.push(make_sysroot_unit(
+                "sysroot-alloc",
+                "alloc",
+                "alloc",
+                &alloc_lib,
+                root_role,
+                &root_triple,
+                vec![],
+                vec![],
+            ));
+
+            let eko_pm_lib = bootstrap_dir.join("eko_proc_macro/src/lib.rs");
+            if eko_pm_lib.is_file() {
+                let pm_keys: Vec<String> = units_json
+                    .iter()
+                    .filter(|u| u["identity"]["kind"].as_str() == Some("proc-macro"))
+                    .filter_map(|u| u["key"].as_str().map(str::to_owned))
+                    .collect();
+                if !pm_keys.is_empty() {
+                    units_json.push(json!({
+                        "key": "sysroot-proc-macro",
+                        "identity": {
+                            "package_namespace": "ps-rust-stdlib",
+                            "package_name": "proc_macro",
+                            "package_version": "0.0.0",
+                            "crate_name": "proc_macro",
+                            "logical_target": "proc_macro",
+                            "logical_root": "proc_macro",
+                            "kind": "library",
+                            "role": "host",
+                            "target_triple": host,
+                            "edition": "2024",
+                            "panic_strategy": "abort",
+                            "features": [],
+                            "cfg": []
+                        },
+                        "crate_root": eko_pm_lib.display().to_string(),
+                        "generator": "none",
+                        "semantics": {
+                            "debug_assertions": root_unit.profile.debug_assertions,
+                            "overflow_checks": root_unit.profile.overflow_checks,
+                            "rustflags": ["-Cpanic=abort"]
+                        }
+                    }));
+                    for pm_key in pm_keys {
+                        edges_json.push(json!({
+                            "from": pm_key,
+                            "extern_name": "proc_macro",
+                            "to": "sysroot-proc-macro",
+                            "kind": "rust",
+                            "role": "host"
+                        }));
+                    }
+                }
+            }
+
+            let std_lib = bootstrap_dir.join("std/src/lib.rs");
+            let std_detect_lib = bootstrap_dir.join("std_detect/src/lib.rs");
+            let unwind_lib = bootstrap_dir.join("unwind/src/lib.rs");
+            let panic_abort_lib = bootstrap_dir.join("panic_abort/src/lib.rs");
+            let rsw_core_lib = bootstrap_dir.join("rustc-std-workspace-core/lib.rs");
+            let rsw_alloc_lib = bootstrap_dir.join("rustc-std-workspace-alloc/lib.rs");
+            let cb_lib = bootstrap_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
+            if std_lib.is_file()
+                && std_detect_lib.is_file()
+                && unwind_lib.is_file()
+                && panic_abort_lib.is_file()
+                && rsw_core_lib.is_file()
+                && rsw_alloc_lib.is_file()
+                && cb_lib.is_file()
+            {
+                if let (Some(libc_lib), Some(hashbrown_lib), Some(cfg_if_lib), Some(demangle_lib)) = (
+                    find_cargo_registry_crate("libc-0.2."),
+                    find_cargo_registry_crate("hashbrown-"),
+                    find_cargo_registry_crate("cfg-if-1."),
+                    find_cargo_registry_crate("rustc-demangle-0.1."),
+                ) {
+                    let non_sysroot_keys: Vec<String> = units_json
+                        .iter()
+                        .filter(|u| {
+                            u["identity"]["package_namespace"].as_str() != Some("ps-rust-stdlib")
+                                && u["identity"]["role"].as_str() == Some(root_role)
+                                && u["identity"]["kind"].as_str() != Some("proc-macro")
+                        })
+                        .filter_map(|u| u["key"].as_str().map(str::to_owned))
+                        .collect();
+
+                    units_json.push(make_sysroot_unit(
+                        "sysroot-std",
+                        "std",
+                        "std",
+                        &std_lib,
+                        root_role,
+                        &root_triple,
+                        vec![],
+                        vec!["backtrace_in_libstd"],
+                    ));
+                    units_json.push(make_sysroot_unit(
+                        "sysroot-std-detect",
+                        "std_detect",
+                        "std_detect",
+                        &std_detect_lib,
+                        root_role,
+                        &root_triple,
+                        vec![],
+                        vec![],
+                    ));
+                    units_json.push(make_sysroot_unit(
+                        "sysroot-unwind",
+                        "unwind",
+                        "unwind",
+                        &unwind_lib,
+                        root_role,
+                        &root_triple,
+                        vec![],
+                        vec![],
+                    ));
+                    units_json.push(make_sysroot_unit(
+                        "sysroot-panic-abort",
+                        "panic_abort",
+                        "panic_abort",
+                        &panic_abort_lib,
+                        root_role,
+                        &root_triple,
+                        vec![],
+                        vec![],
+                    ));
+                    units_json.push(make_sysroot_unit(
+                        "sysroot-rustc-std-workspace-core",
+                        "rustc-std-workspace-core",
+                        "rustc_std_workspace_core",
+                        &rsw_core_lib,
+                        root_role,
+                        &root_triple,
+                        vec![],
+                        vec![],
+                    ));
+                    units_json.push(make_sysroot_unit(
+                        "sysroot-rustc-std-workspace-alloc",
+                        "rustc-std-workspace-alloc",
+                        "rustc_std_workspace_alloc",
+                        &rsw_alloc_lib,
+                        root_role,
+                        &root_triple,
+                        vec![],
+                        vec![],
+                    ));
+                    units_json.push(make_sysroot_unit(
+                        "sysroot-compiler-builtins",
+                        "compiler_builtins",
+                        "compiler_builtins",
+                        &cb_lib,
+                        root_role,
+                        &root_triple,
+                        vec!["arch", "compiler-builtins", "default", "unmangled-names"],
+                        vec![],
+                    ));
+                    units_json.push(make_sysroot_unit(
+                        "sysroot-libc",
+                        "libc",
+                        "libc",
+                        &libc_lib,
+                        root_role,
+                        &root_triple,
+                        vec!["align", "rustc-dep-of-std"],
+                        vec![],
+                    ));
+                    units_json.push(make_sysroot_unit(
+                        "sysroot-hashbrown",
+                        "hashbrown",
+                        "hashbrown",
+                        &hashbrown_lib,
+                        root_role,
+                        &root_triple,
+                        vec![
+                            "alloc",
+                            "core",
+                            "nightly",
+                            "rustc-dep-of-std",
+                            "rustc-internal-api",
+                        ],
+                        vec![],
+                    ));
+                    units_json.push(make_sysroot_unit(
+                        "sysroot-cfg-if",
+                        "cfg-if",
+                        "cfg_if",
+                        &cfg_if_lib,
+                        root_role,
+                        &root_triple,
+                        vec!["core", "rustc-dep-of-std"],
+                        vec![],
+                    ));
+                    units_json.push(make_sysroot_unit(
+                        "sysroot-rustc-demangle",
+                        "rustc-demangle",
+                        "rustc_demangle",
+                        &demangle_lib,
+                        root_role,
+                        &root_triple,
+                        vec!["core", "rustc-dep-of-std"],
+                        vec![],
+                    ));
+
+                    for (from, extern_name, to) in [
+                        ("sysroot-std", "core", "sysroot-core"),
+                        ("sysroot-std", "alloc", "sysroot-alloc"),
+                        ("sysroot-std", "libc", "sysroot-libc"),
+                        ("sysroot-std", "hashbrown", "sysroot-hashbrown"),
+                        ("sysroot-std", "cfg_if", "sysroot-cfg-if"),
+                        ("sysroot-std", "rustc_demangle", "sysroot-rustc-demangle"),
+                        ("sysroot-std", "std_detect", "sysroot-std-detect"),
+                        ("sysroot-std", "unwind", "sysroot-unwind"),
+                        ("sysroot-std", "panic_abort", "sysroot-panic-abort"),
+                        (
+                            "sysroot-rustc-std-workspace-core",
+                            "core",
+                            "sysroot-core",
+                        ),
+                        (
+                            "sysroot-rustc-std-workspace-alloc",
+                            "alloc",
+                            "sysroot-alloc",
+                        ),
+                        (
+                            "sysroot-compiler-builtins",
+                            "core",
+                            "sysroot-rustc-std-workspace-core",
+                        ),
+                        ("sysroot-libc", "core", "sysroot-rustc-std-workspace-core"),
+                        ("sysroot-hashbrown", "core", "sysroot-rustc-std-workspace-core"),
+                        (
+                            "sysroot-hashbrown",
+                            "alloc",
+                            "sysroot-rustc-std-workspace-alloc",
+                        ),
+                        ("sysroot-cfg-if", "core", "sysroot-rustc-std-workspace-core"),
+                        (
+                            "sysroot-rustc-demangle",
+                            "core",
+                            "sysroot-rustc-std-workspace-core",
+                        ),
+                    ] {
+                        edges_json.push(json!({
+                            "from": from,
+                            "extern_name": extern_name,
+                            "to": to,
+                            "kind": "rust",
+                            "role": root_role
+                        }));
+                    }
+
+                    for u_key in non_sysroot_keys {
+                        edges_json.push(json!({
+                            "from": u_key,
+                            "extern_name": "std",
+                            "to": "sysroot-std",
+                            "kind": "rust",
+                            "role": root_role
+                        }));
+                    }
+                }
             }
         }
 
@@ -852,4 +1198,130 @@ async fn compile_emitted_graphs(
         );
     }
     Ok(())
+}
+
+fn find_cargo_registry_crate(prefix: &str) -> Option<PathBuf> {
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cargo")))?;
+    let registry_src = cargo_home.join("registry/src");
+    let index_entries = fs::read_dir(registry_src).ok()?;
+    let mut best: Option<(String, PathBuf)> = None;
+    for index_entry in index_entries.flatten() {
+        let Ok(crate_entries) = fs::read_dir(index_entry.path()) else {
+            continue;
+        };
+        for crate_entry in crate_entries.flatten() {
+            let name = crate_entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !name_str.starts_with(prefix) {
+                continue;
+            }
+            let lib_rs = crate_entry.path().join("src/lib.rs");
+            if lib_rs.is_file()
+                && best
+                    .as_ref()
+                    .is_none_or(|(best_name, _)| name_str.as_ref() > best_name.as_str())
+            {
+                best = Some((name_str.into_owned(), lib_rs));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinct_package_namespaces_prevent_collision() {
+        let tmp = std::env::temp_dir().join("cargo_vip_plan_ns_test");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let unit_graph = json!({
+            "version": 1,
+            "roots": [0],
+            "units": [
+                {
+                    "pkg_id": "path+file:///home/user/code/app#app@0.1.0",
+                    "target": {
+                        "name": "app",
+                        "kind": ["bin"],
+                        "src_path": "/home/user/code/app/src/main.rs",
+                        "edition": "2024"
+                    },
+                    "profile": {
+                        "name": "dev",
+                        "opt_level": "0",
+                        "debug_assertions": true,
+                        "overflow_checks": true,
+                        "panic": "abort"
+                    },
+                    "features": [],
+                    "mode": "build",
+                    "dependencies": [
+                        { "index": 1, "extern_crate_name": "dep_a" },
+                        { "index": 2, "extern_crate_name": "dep_b" }
+                    ]
+                },
+                {
+                    "pkg_id": "path+file:///home/user/code/DataBucket/codegen#data_bucket_derive@0.3.18",
+                    "target": {
+                        "name": "data_bucket_derive",
+                        "kind": ["proc-macro"],
+                        "src_path": "/home/user/code/DataBucket/codegen/src/lib.rs",
+                        "edition": "2021"
+                    },
+                    "profile": {
+                        "name": "dev",
+                        "opt_level": "0",
+                        "debug_assertions": true,
+                        "overflow_checks": true,
+                        "panic": "abort"
+                    },
+                    "features": [],
+                    "mode": "build",
+                    "dependencies": []
+                },
+                {
+                    "pkg_id": "registry+https://github.com/rust-lang/crates.io-index#data_bucket_derive@0.3.18",
+                    "target": {
+                        "name": "data_bucket_derive",
+                        "kind": ["proc-macro"],
+                        "src_path": "/home/user/.cargo/registry/src/index/data_bucket_derive-0.3.18/src/lib.rs",
+                        "edition": "2021"
+                    },
+                    "profile": {
+                        "name": "dev",
+                        "opt_level": "0",
+                        "debug_assertions": true,
+                        "overflow_checks": true,
+                        "panic": "abort"
+                    },
+                    "features": [],
+                    "mode": "build",
+                    "dependencies": []
+                }
+            ]
+        });
+        let json_bytes = serde_json::to_vec(&unit_graph).unwrap();
+        let emitted = emit_source_graphs_from_json(
+            &json_bytes,
+            false,
+            "aarch64-apple-darwin",
+            None,
+            &tmp,
+        )
+        .unwrap();
+        assert_eq!(emitted.len(), 1);
+        let body: Value = serde_json::from_slice(&fs::read(&emitted[0].1).unwrap()).unwrap();
+        let units = body["units"].as_array().unwrap();
+        let ns1 = units.iter().find(|u| u["key"] == "unit-1").unwrap()["identity"]["package_namespace"].as_str().unwrap();
+        let ns2 = units.iter().find(|u| u["key"] == "unit-2").unwrap()["identity"]["package_namespace"].as_str().unwrap();
+        assert_ne!(ns1, ns2);
+        assert_eq!(ns1, "path+file:///home/user/code/DataBucket/codegen");
+        assert_eq!(ns2, "crates.io");
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
