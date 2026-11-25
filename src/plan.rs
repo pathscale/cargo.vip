@@ -1111,20 +1111,109 @@ fn emit_source_graphs(
     Ok(emitted)
 }
 
-fn reported_function_objects(stdout: &[u8]) -> usize {
-    let Ok(text) = std::str::from_utf8(stdout) else {
-        return 0;
-    };
-    for line in text.lines() {
-        if let Some(header) = line.strip_prefix("function_objects[") {
-            if let Some((count, _)) = header.split_once("]{") {
-                if let Ok(parsed) = count.parse::<usize>() {
-                    return parsed;
+fn toon_cells(line: &str) -> Result<Vec<String>> {
+    let bytes = line.as_bytes();
+    let mut cells = Vec::new();
+    let mut at = 0;
+    loop {
+        if bytes.get(at) == Some(&b'"') {
+            let start = at;
+            at += 1;
+            let mut escaped = false;
+            let mut closed = false;
+            while at < bytes.len() {
+                let byte = bytes[at];
+                at += 1;
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    closed = true;
+                    break;
                 }
             }
+            ensure!(closed, "unterminated function_objects quoted cell");
+            cells.push(serde_json::from_str::<String>(&line[start..at])?);
+        } else {
+            let end = line[at..].find(',').map_or(line.len(), |end| at + end);
+            cells.push(line[at..end].to_owned());
+            at = end;
+        }
+        if at == bytes.len() {
+            break;
+        }
+        ensure!(bytes[at] == b',', "invalid function_objects delimiter");
+        at += 1;
+        if at == bytes.len() {
+            cells.push(String::new());
+            break;
         }
     }
-    0
+    Ok(cells)
+}
+
+fn parse_pack_object_location(cell: &str) -> Result<(&Path, u64, u64)> {
+    let (pack_raw, range_raw) = cell
+        .rsplit_once('#')
+        .context("reported function object path must be <pack path>#<offset>+<len>")?;
+    let (offset_raw, len_raw) = range_raw
+        .split_once('+')
+        .context("reported function object range must be <offset>+<len>")?;
+    let byte_offset: u64 = offset_raw
+        .parse()
+        .context("invalid function object pack offset")?;
+    let byte_len: u64 = len_raw
+        .parse()
+        .context("invalid function object pack length")?;
+    ensure!(
+        byte_offset >= 64 && byte_offset % 16 == 0 && byte_len > 0,
+        "invalid function object pack byte range {byte_offset}+{byte_len}"
+    );
+    let pack_path = Path::new(pack_raw);
+    ensure!(
+        pack_path.is_absolute() && pack_path.extension().is_some_and(|ext| ext == "pack"),
+        "reported function object pack path must be an absolute .pack file"
+    );
+    Ok((pack_path, byte_offset, byte_len))
+}
+
+fn reported_function_objects(stdout: &[u8]) -> Result<usize> {
+    let text = std::str::from_utf8(stdout).context("compiler stdout is not valid UTF-8")?;
+    let lines = text.lines().collect::<Vec<_>>();
+    for (index, line) in lines.iter().enumerate() {
+        let Some(header) = line.strip_prefix("function_objects[") else {
+            continue;
+        };
+        let (count_raw, fields) = header
+            .split_once("]{")
+            .context("malformed function_objects header")?;
+        let count: usize = count_raw
+            .parse()
+            .context("invalid function_objects count")?;
+        ensure!(count <= 1_000_000, "function_objects count bound exceeded");
+        let fields = fields
+            .strip_suffix("}:")
+            .context("malformed function_objects columns")?
+            .split(',')
+            .collect::<Vec<_>>();
+        let path_col = fields
+            .iter()
+            .position(|field| *field == "path")
+            .context("function_objects table has no path column")?;
+        for offset in 1..=count {
+            let row = lines
+                .get(index + offset)
+                .context("truncated function_objects table")?
+                .strip_prefix("  ")
+                .context("invalid function_objects row")?;
+            let values = toon_cells(row)?;
+            ensure!(values.len() == fields.len(), "invalid function_objects row width");
+            parse_pack_object_location(&values[path_col])?;
+        }
+        return Ok(count);
+    }
+    bail!("missing function_objects table in compiler receipt")
 }
 
 async fn compile_emitted_graphs(
@@ -1177,7 +1266,10 @@ async fn compile_emitted_graphs(
             .with_context(|| format!("writing compile receipt {}", stdout_path.display()))?;
         fs::write(&stderr_path, &output.stderr)
             .with_context(|| format!("writing compile diagnostics {}", stderr_path.display()))?;
-        let objects = reported_function_objects(&output.stdout);
+        let (objects, receipt_err) = match reported_function_objects(&output.stdout) {
+            Ok(count) => (count, None),
+            Err(err) => (0, Some(err)),
+        };
         rows.push(format!(
             "{root_key}\t{status}\t{elapsed}s\tobjects={objects}\tstdout={}\tstderr={}",
             stdout_path.display(),
@@ -1185,6 +1277,8 @@ async fn compile_emitted_graphs(
         ));
         if !output.status.success() {
             failures.push(format!("{root_key} ({status})"));
+        } else if let Some(err) = receipt_err {
+            failures.push(format!("{root_key} ({err})"));
         }
     }
 
