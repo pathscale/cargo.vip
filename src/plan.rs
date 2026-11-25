@@ -1111,19 +1111,20 @@ fn emit_source_graphs(
     Ok(emitted)
 }
 
-fn count_objects(dir: &Path) -> usize {
-    let mut count = 0;
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                count += count_objects(&path);
-            } else if path.extension().is_some_and(|ext| ext == "o") {
-                count += 1;
+fn reported_function_objects(stdout: &[u8]) -> usize {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(header) = line.strip_prefix("function_objects[") {
+            if let Some((count, _)) = header.split_once("]{") {
+                if let Ok(parsed) = count.parse::<usize>() {
+                    return parsed;
+                }
             }
         }
     }
-    count
+    0
 }
 
 async fn compile_emitted_graphs(
@@ -1176,7 +1177,7 @@ async fn compile_emitted_graphs(
             .with_context(|| format!("writing compile receipt {}", stdout_path.display()))?;
         fs::write(&stderr_path, &output.stderr)
             .with_context(|| format!("writing compile diagnostics {}", stderr_path.display()))?;
-        let objects = count_objects(&obj_dir);
+        let objects = reported_function_objects(&output.stdout);
         rows.push(format!(
             "{root_key}\t{status}\t{elapsed}s\tobjects={objects}\tstdout={}\tstderr={}",
             stdout_path.display(),
