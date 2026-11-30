@@ -702,7 +702,10 @@ struct TargetCodegen<'a> {
     rustflags: &'a [String],
 }
 
-fn apply_target_codegen(unit: &mut Value, codegen: &TargetCodegen<'_>) {
+/// `with_cfg` is false for the injected sysroot units: the compile driver matches a language
+/// root to its library unit by cfg, so those units must keep exactly the cfg the language root
+/// declares. They still receive the codegen flags.
+fn apply_target_codegen(unit: &mut Value, codegen: &TargetCodegen<'_>, with_cfg: bool) {
     if unit["identity"]["role"].as_str() != Some("target") {
         return;
     }
@@ -712,7 +715,7 @@ fn apply_target_codegen(unit: &mut Value, codegen: &TargetCodegen<'_>) {
                 flags.push(json!(format!("-Ctarget-cpu={cpu}")));
             }
         }
-        if let Some(cfg) = unit["identity"]["cfg"].as_array_mut() {
+        if with_cfg && let Some(cfg) = unit["identity"]["cfg"].as_array_mut() {
             cfg.push(json!(format!("eko_cpu=\"{cpu}\"")));
         }
     }
@@ -878,7 +881,7 @@ fn emit_source_graphs(
                     "rustflags": rustflags
                 }
             });
-            apply_target_codegen(&mut projected, codegen);
+            apply_target_codegen(&mut projected, codegen, true);
             if let Some(previous) = identities.insert(projected["identity"].to_string(), unit_idx) {
                 ensure!(
                     previous == unit_idx,
@@ -997,7 +1000,7 @@ fn emit_source_graphs(
                         "rustflags": rustflags.clone()
                     }
                 });
-                apply_target_codegen(&mut unit, codegen);
+                apply_target_codegen(&mut unit, codegen, false);
                 unit
             };
 
