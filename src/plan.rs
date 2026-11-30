@@ -27,7 +27,7 @@ pub(super) struct PlanRequest {
 }
 
 #[derive(Debug, Deserialize)]
-struct SerializedUnitGraph {
+pub(super) struct SerializedUnitGraph {
     version: u32,
     units: Vec<SerializedUnit>,
     roots: Vec<usize>,
@@ -81,14 +81,15 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
     let mut request = PlanRequest::default();
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
+        if let Some(roots) = language_roots_arg(arg, &mut iter)? {
+            request.language_roots = Some(roots);
+            continue;
+        }
         match arg.as_str() {
             "--emit-source-graph" => {
                 request.emit_source_graph = Some(PathBuf::from(next_value(&mut iter, arg)?));
             }
             "--every-unit-root" => request.every_unit_root = true,
-            "--language-roots" => {
-                request.language_roots = Some(PathBuf::from(next_value(&mut iter, arg)?));
-            }
             "--compile-with" | "--compile-with-ekors" => {
                 request.compile_with = Some(PathBuf::from(next_value(&mut iter, arg)?));
             }
@@ -116,9 +117,6 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
                 if let Some(value) = other.strip_prefix("--emit-source-graph=") {
                     ensure!(!value.is_empty(), "--emit-source-graph needs a path");
                     request.emit_source_graph = Some(PathBuf::from(value));
-                } else if let Some(value) = other.strip_prefix("--language-roots=") {
-                    ensure!(!value.is_empty(), "--language-roots needs a path");
-                    request.language_roots = Some(PathBuf::from(value));
                 } else if let Some(value) = other
                     .strip_prefix("--compile-with=")
                     .or_else(|| other.strip_prefix("--compile-with-ekors="))
@@ -168,6 +166,22 @@ fn next_value<'a>(iter: &mut impl Iterator<Item = &'a String>, flag: &str) -> Re
     Ok(value.clone())
 }
 
+/// `--language-roots <DIR>` or `--language-roots=<DIR>`: the one spelling `plan`, `build` and
+/// `check` accept (with `build` and `check` it selects the stage 0 build, src/stage0.rs).
+pub(super) fn language_roots_arg<'a>(
+    arg: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+) -> Result<Option<PathBuf>> {
+    if arg == "--language-roots" {
+        return Ok(Some(PathBuf::from(next_value(iter, arg)?)));
+    }
+    if let Some(value) = arg.strip_prefix("--language-roots=") {
+        ensure!(!value.is_empty(), "--language-roots needs a path");
+        return Ok(Some(PathBuf::from(value)));
+    }
+    Ok(None)
+}
+
 fn validate_opt_level(level: &str) -> Result<String> {
     ensure!(
         matches!(level, "O0" | "O1" | "O2" | "O3" | "Os" | "Oz" | "Ofast"),
@@ -204,7 +218,7 @@ fn has_explicit_target_arg(args: &[String]) -> bool {
         .any(|arg| arg == "--target" || arg.starts_with("--target="))
 }
 
-async fn run_cargo_unit_graph(
+pub(super) async fn run_cargo_unit_graph(
     cargo_bin: &str,
     manifest_dir: &Path,
     config: &[String],
@@ -405,7 +419,7 @@ const fn default_host_triple() -> &'static str {
     }
 }
 
-fn manifest_working_dir(cargo_build_args: &[String]) -> Result<PathBuf> {
+pub(super) fn manifest_working_dir(cargo_build_args: &[String]) -> Result<PathBuf> {
     let mut iter = cargo_build_args.iter();
     while let Some(arg) = iter.next() {
         if arg == "--manifest-path" {
@@ -431,22 +445,63 @@ fn manifest_working_dir(cargo_build_args: &[String]) -> Result<PathBuf> {
     std::env::current_dir().context("getting current directory")
 }
 
-/// Infer `<bootstrap>` when a configured `core` library unit lives at `<bootstrap>/core/src/lib.rs`.
-fn infer_language_roots(graph: &SerializedUnitGraph, workspace_dir: &Path) -> PathBuf {
+/// `<bootstrap>` when a configured `core` library unit lives at `<bootstrap>/core/src/lib.rs`.
+pub(super) fn configured_language_roots(graph: &SerializedUnitGraph) -> Option<PathBuf> {
     for unit in &graph.units {
         if target_kind_str(&unit.target) == "library" && crate_name(&unit.target) == "core" {
             if let Some(src_path) = &unit.target.src_path {
                 if let Some(core_dir) = src_path.parent().and_then(Path::parent) {
                     if core_dir.file_name().is_some_and(|name| name == "core") {
                         if let Some(bootstrap) = core_dir.parent() {
-                            return bootstrap.to_path_buf();
+                            return Some(bootstrap.to_path_buf());
                         }
                     }
                 }
             }
         }
     }
-    workspace_dir.join("bootstrap")
+    None
+}
+
+/// Infer `<bootstrap>` from the graph, else `<workspace>/bootstrap`.
+fn infer_language_roots(graph: &SerializedUnitGraph, workspace_dir: &Path) -> PathBuf {
+    configured_language_roots(graph).unwrap_or_else(|| workspace_dir.join("bootstrap"))
+}
+
+/// `<package> <version>: <target kinds>` for every build script and proc macro target in the
+/// graph, once each.
+pub(super) fn host_tool_units(graph: &SerializedUnitGraph) -> Result<Vec<String>> {
+    let mut found = BTreeSet::new();
+    for unit in &graph.units {
+        if unit
+            .target
+            .kind
+            .iter()
+            .any(|kind| kind == "custom-build" || kind == "proc-macro")
+        {
+            let pkg = parse_pkg_id(&unit.pkg_id)?;
+            found.insert(format!(
+                "{} {}: {}",
+                pkg.name,
+                pkg.version,
+                unit.target.kind.join(",")
+            ));
+        }
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// The package names of the graph's roots, sorted, once each.
+pub(super) fn root_package_names(graph: &SerializedUnitGraph) -> Result<Vec<String>> {
+    let mut names = BTreeSet::new();
+    for &index in &graph.roots {
+        let unit = graph
+            .units
+            .get(index)
+            .with_context(|| format!("root unit index {index} out of bounds"))?;
+        names.insert(parse_pkg_id(&unit.pkg_id)?.name);
+    }
+    Ok(names.into_iter().collect())
 }
 
 pub(super) fn parse_pkg_id(pkg_id: &str) -> Result<PackageCoords> {

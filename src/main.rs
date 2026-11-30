@@ -26,19 +26,29 @@ mod plan;
 mod proxy;
 mod publish;
 mod registry;
+mod stage0;
 #[cfg(test)]
 mod tests;
 
 use anyhow::{Context, Result, bail};
 
+fn main() -> Result<()> {
+    // Started by cargo as the stage 0 rustc wrapper: apply the rules to this one rustc call and
+    // exit with its status, before any runtime, logging or registry work.
+    if let Some(code) = stage0::wrapper_main() {
+        std::process::exit(code);
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_target(false)
         .without_time()
         .init();
 
-    let args = cli::parse_args();
+    let mut args = cli::parse_args();
     cli::validate_build_driver_request(&args)?;
     let plan_request =
         if args.build_driver.is_none() && args.cargo_args.first().is_some_and(|a| a == "plan") {
@@ -49,6 +59,23 @@ async fn main() -> Result<()> {
         } else {
             None
         };
+    // `cargo vip build|check --language-roots <DIR>` is the stage 0 build (src/stage0.rs).
+    let stage0_request = if args.build_driver.is_none() {
+        stage0::parse_request(&args.cargo_args)
+            .unwrap_or_else(|error| std::process::exit(stage0::refused(&error)))
+    } else {
+        None
+    };
+    if stage0_request.is_some() {
+        if args.serve {
+            bail!("`cargo vip build|check --language-roots` cannot be combined with --serve");
+        }
+        // Stage 0 builds offline; that also keeps the registry resolution below from asking the
+        // broker for a key.
+        if !cli::is_offline_cargo_invocation(&args) {
+            args.cargo_args.insert(1, "--offline".to_owned());
+        }
+    }
     let file = config::load_file_config()?;
 
     if args.cargo_args.first().is_some_and(|a| a == "login") {
@@ -90,6 +117,13 @@ async fn main() -> Result<()> {
     }
     if args.cargo_args.is_empty() {
         bail!("nothing to run: try `cargo vip build`, or --serve to stay in the foreground");
+    }
+    if let Some(request) = &stage0_request {
+        let code = stage0::execute(request, &config, &envs).await;
+        for task in serving {
+            task.abort();
+        }
+        std::process::exit(code);
     }
     if let Some(request) = &plan_request {
         let outcome = plan::execute_plan(&args, request, &config, envs).await;

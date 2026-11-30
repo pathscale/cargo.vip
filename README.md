@@ -105,6 +105,31 @@ Additional `plan` options (`--language-roots <DIR>`, `--opt-level <O0..O3|Os|Oz|
 or `--frozen` is passed and no registry credentials are configured, `cargo vip` skips broker
 credential exchange so local/offline builds and plans work without stored tokens.
 
+### Stage 0 builds against an empty sysroot
+
+`cargo vip build --language-roots <DIR>` and `cargo vip check --language-roots <DIR>` build a
+package with rustc against an empty sysroot, taking `core`, `alloc` and `compiler_builtins` from
+`<DIR>/core`, `<DIR>/alloc` and `<DIR>/compiler_builtins` and from nowhere else:
+
+```sh
+cargo vip build --language-roots ../ekostd/bootstrap --manifest-path ekod/Cargo.toml --bins --release
+cargo vip check --language-roots ../ekostd/bootstrap --manifest-path ekod/Cargo.toml \
+  --keep-going --bin ekod --summary survey.txt
+```
+
+It refuses `RUSTFLAGS`, a rustc wrapper and `RUSTC_BOOTSTRAP=1` in the environment or in a cargo
+config, and a build script or proc macro in the unit graph (`check --keep-going` lists them
+instead). It builds the three language crates inside the package's own graph, reads their rlib
+paths from cargo's artifact messages, and builds the package with `cargo-vip` itself as the rustc
+wrapper (`RUSTC_WRAPPER`, the pins in `CARGO_VIP_STAGE0`). The wrapper refuses a rustc call
+without exactly one `--sysroot /dev/null` and `-Cpanic=abort`, or one that compiles a build
+script, a proc macro or a test harness (`cargo vip stage0: refused: <reason>`, exit 101); it
+gives `RUSTC_BOOTSTRAP=1` to the three language crates only and every other unit exactly the
+pinned rlibs. The flags come from the package's cargo configuration: the wrapper checks them and
+adds none. Stage 0 builds always run `--offline`. Logs, the units marked for rebuild and the
+survey summary go to `<target-dir>/stage0-logs/`. Exit codes: 0 built, 2 refused or failed; the
+survey exits 0 when cargo succeeded and 1 when it did not.
+
 With one saved token, the wrapper can select it without a registry index in
 Cargo config. When you have tokens for multiple products, add an index entry to
 each repository so `cargo vip` knows which bucket that project uses.
