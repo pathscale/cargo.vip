@@ -20,6 +20,9 @@ pub(super) struct PlanRequest {
     pub(super) opt_level: Option<String>,
     pub(super) filter: Vec<String>,
     pub(super) timing: bool,
+    pub(super) target_cpu: Option<String>,
+    pub(super) rustflags: Vec<String>,
+    pub(super) no_target_cpu_flag: bool,
     pub(super) cargo_build_args: Vec<String>,
 }
 
@@ -102,6 +105,13 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
                 request.filter.push(next_value(&mut iter, arg)?);
             }
             "--timing" => request.timing = true,
+            "--target-cpu" => {
+                request.target_cpu = Some(canonical_target_cpu(&next_value(&mut iter, arg)?)?);
+            }
+            "--rustflag" => {
+                request.rustflags.push(next_value(&mut iter, arg)?);
+            }
+            "--no-target-cpu-flag" => request.no_target_cpu_flag = true,
             other => {
                 if let Some(value) = other.strip_prefix("--emit-source-graph=") {
                     ensure!(!value.is_empty(), "--emit-source-graph needs a path");
@@ -126,6 +136,11 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
                 } else if let Some(value) = other.strip_prefix("--filter=") {
                     ensure!(!value.is_empty(), "--filter needs a rule");
                     request.filter.push(value.to_owned());
+                } else if let Some(value) = other.strip_prefix("--target-cpu=") {
+                    request.target_cpu = Some(canonical_target_cpu(value)?);
+                } else if let Some(value) = other.strip_prefix("--rustflag=") {
+                    ensure!(!value.is_empty(), "--rustflag needs a flag");
+                    request.rustflags.push(value.to_owned());
                 } else {
                     request.cargo_build_args.push(arg.clone());
                 }
@@ -159,6 +174,28 @@ fn validate_opt_level(level: &str) -> Result<String> {
         "unsupported --opt-level {level}; expected O0, O1, O2, O3, Os, Oz, or Ofast"
     );
     Ok(level.to_owned())
+}
+
+/// Maps CPU aliases onto the canonical names used for `-Ctarget-cpu` and the `eko_cpu`
+/// cfg. Known canonical names: graviton2, graviton3, graviton4, graviton5, apple-m4,
+/// generic. Unknown names pass through unchanged once they are shown to be well formed.
+fn canonical_target_cpu(name: &str) -> Result<String> {
+    let canonical = match name {
+        "neoverse-n1" => "graviton2",
+        "neoverse-v1" => "graviton3",
+        "neoverse-v2" => "graviton4",
+        "neoverse-v3" => "graviton5",
+        "m4" => "apple-m4",
+        other => other,
+    };
+    ensure!(
+        !canonical.is_empty()
+            && canonical
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-')),
+        "invalid --target-cpu {name:?}; expected only [A-Za-z0-9._+-]"
+    );
+    Ok(canonical.to_owned())
 }
 
 fn has_explicit_target_arg(args: &[String]) -> bool {
@@ -280,8 +317,19 @@ pub(super) async fn execute_plan(
         } else {
             graph.roots.clone()
         };
-        let emitted =
-            emit_source_graphs(&selected_roots, &graph, &host, &language_roots, &graph_dir)?;
+        let codegen = TargetCodegen {
+            target_cpu: request.target_cpu.as_deref(),
+            cpu_flag: !request.no_target_cpu_flag,
+            rustflags: &request.rustflags,
+        };
+        let emitted = emit_source_graphs(
+            &selected_roots,
+            &graph,
+            &host,
+            &language_roots,
+            &graph_dir,
+            &codegen,
+        )?;
         if let Some(compiler_client) = &request.compile_with {
             let socket =
                 match &request.socket {
@@ -646,6 +694,35 @@ struct EmittedGraph {
     target_triple: String,
 }
 
+/// Per-plan codegen additions applied to `role == "target"` units only.
+#[derive(Default)]
+struct TargetCodegen<'a> {
+    target_cpu: Option<&'a str>,
+    cpu_flag: bool,
+    rustflags: &'a [String],
+}
+
+fn apply_target_codegen(unit: &mut Value, codegen: &TargetCodegen<'_>) {
+    if unit["identity"]["role"].as_str() != Some("target") {
+        return;
+    }
+    if let Some(cpu) = codegen.target_cpu {
+        if codegen.cpu_flag {
+            if let Some(flags) = unit["semantics"]["rustflags"].as_array_mut() {
+                flags.push(json!(format!("-Ctarget-cpu={cpu}")));
+            }
+        }
+        if let Some(cfg) = unit["identity"]["cfg"].as_array_mut() {
+            cfg.push(json!(format!("eko_cpu=\"{cpu}\"")));
+        }
+    }
+    if let Some(flags) = unit["semantics"]["rustflags"].as_array_mut() {
+        for flag in codegen.rustflags {
+            flags.push(json!(flag));
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn emit_source_graphs_from_json(
     unit_graph_json: &[u8],
@@ -671,10 +748,17 @@ pub(super) fn emit_source_graphs_from_json(
         graph.roots.clone()
     };
     Ok(
-        emit_source_graphs(&selected_roots, &graph, host, &inferred, out_dir)?
-            .into_iter()
-            .map(|item| (item.root_key, item.graph_path))
-            .collect(),
+        emit_source_graphs(
+            &selected_roots,
+            &graph,
+            host,
+            &inferred,
+            out_dir,
+            &TargetCodegen::default(),
+        )?
+        .into_iter()
+        .map(|item| (item.root_key, item.graph_path))
+        .collect(),
     )
 }
 
@@ -704,6 +788,7 @@ fn emit_source_graphs(
     host: &str,
     bootstrap_dir: &Path,
     out_dir: &Path,
+    codegen: &TargetCodegen<'_>,
 ) -> Result<Vec<EmittedGraph>> {
     fs::create_dir_all(out_dir).with_context(|| {
         format!(
@@ -770,7 +855,7 @@ fn emit_source_graphs(
                 Vec::new()
             };
             let cfg = bootstrap_portable_backend_cfg(&pkg.name, &triple);
-            let projected = json!({
+            let mut projected = json!({
                 "key": key,
                 "identity": {
                     "package_namespace": pkg.namespace,
@@ -795,6 +880,7 @@ fn emit_source_graphs(
                     "rustflags": rustflags
                 }
             });
+            apply_target_codegen(&mut projected, codegen);
             if let Some(previous) = identities.insert(projected["identity"].to_string(), unit_idx) {
                 ensure!(
                     previous == unit_idx,
@@ -888,7 +974,7 @@ fn emit_source_graphs(
                                      triple: &str,
                                      features: Vec<&str>,
                                      cfg: Vec<&str>| {
-                json!({
+                let mut unit = json!({
                     "key": key,
                     "identity": {
                         "package_namespace": "ps-rust-stdlib",
@@ -912,7 +998,9 @@ fn emit_source_graphs(
                         "overflow_checks": root_unit.profile.overflow_checks,
                         "rustflags": rustflags.clone()
                     }
-                })
+                });
+                apply_target_codegen(&mut unit, codegen);
+                unit
             };
 
             units_json.push(make_sysroot_unit(
