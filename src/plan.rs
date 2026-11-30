@@ -747,22 +747,20 @@ pub(super) fn emit_source_graphs_from_json(
     } else {
         graph.roots.clone()
     };
-    Ok(
-        emit_source_graphs(
-            &selected_roots,
-            &graph,
-            host,
-            &inferred,
-            out_dir,
-            &TargetCodegen::default(),
-        )?
-        .into_iter()
-        .map(|item| (item.root_key, item.graph_path))
-        .collect(),
-    )
+    Ok(emit_source_graphs(
+        &selected_roots,
+        &graph,
+        host,
+        &inferred,
+        out_dir,
+        &TargetCodegen::default(),
+    )?
+    .into_iter()
+    .map(|item| (item.root_key, item.graph_path))
+    .collect())
 }
 
-/// Backend cfgs that keep RustCrypto crates on their portable code paths when compiled
+/// Backend cfgs that keep `RustCrypto` crates on their portable code paths when compiled
 /// against the `ekostd/bootstrap` language roots. Their aarch64 backends import NEON,
 /// AES, PMULL and SHA2 intrinsics (`vst1q_u8`, `vaeseq_u8`, `vsha256hq_u32`, `vaddq_u32`)
 /// that the bootstrap `core::arch::aarch64` does not provide. The cfg names and values are
@@ -1250,7 +1248,11 @@ fn emit_source_graphs(
                 // forbids package dependency edges touching language declaration units and wires
                 // `core` and `alloc` automatically for every non-core unit.
                 for (from, extern_name, to) in [
-                    ("sysroot-std", "compiler_builtins", "sysroot-compiler-builtins"),
+                    (
+                        "sysroot-std",
+                        "compiler_builtins",
+                        "sysroot-compiler-builtins",
+                    ),
                     ("sysroot-std", "libc", "sysroot-libc"),
                     ("sysroot-std", "hashbrown", "sysroot-hashbrown"),
                     ("sysroot-std", "cfg_if", "sysroot-cfg-if"),
@@ -1264,7 +1266,11 @@ fn emit_source_graphs(
                         "sysroot-rustc-std-workspace-core",
                     ),
                     ("sysroot-libc", "core", "sysroot-rustc-std-workspace-core"),
-                    ("sysroot-hashbrown", "core", "sysroot-rustc-std-workspace-core"),
+                    (
+                        "sysroot-hashbrown",
+                        "core",
+                        "sysroot-rustc-std-workspace-core",
+                    ),
                     (
                         "sysroot-hashbrown",
                         "alloc",
@@ -1321,8 +1327,7 @@ fn emit_source_graphs(
                     .find(|u| {
                         u["identity"]["crate_name"].as_str() == Some("compiler_builtins")
                             && u["identity"]["role"].as_str() == Some(root_role)
-                            && u["identity"]["target_triple"].as_str()
-                                == Some(root_triple.as_str())
+                            && u["identity"]["target_triple"].as_str() == Some(root_triple.as_str())
                     })
                     .and_then(|u| u["key"].as_str().map(str::to_owned));
                 let cb_unit_key = if let Some(existing) = existing_cb_key {
@@ -1483,7 +1488,10 @@ fn reported_function_objects(stdout: &[u8]) -> Result<usize> {
                 .strip_prefix("  ")
                 .context("invalid function_objects row")?;
             let values = toon_cells(row)?;
-            ensure!(values.len() == fields.len(), "invalid function_objects row width");
+            ensure!(
+                values.len() == fields.len(),
+                "invalid function_objects row width"
+            );
             parse_pack_object_location(&values[path_col])?;
         }
         return Ok(count);
@@ -1756,19 +1764,20 @@ mod tests {
             ]
         });
         let json_bytes = serde_json::to_vec(&unit_graph).unwrap();
-        let emitted = emit_source_graphs_from_json(
-            &json_bytes,
-            false,
-            "aarch64-apple-darwin",
-            None,
-            &tmp,
-        )
-        .unwrap();
+        let emitted =
+            emit_source_graphs_from_json(&json_bytes, false, "aarch64-apple-darwin", None, &tmp)
+                .unwrap();
         assert_eq!(emitted.len(), 1);
         let body: Value = serde_json::from_slice(&fs::read(&emitted[0].1).unwrap()).unwrap();
         let units = body["units"].as_array().unwrap();
-        let ns1 = units.iter().find(|u| u["key"] == "unit-1").unwrap()["identity"]["package_namespace"].as_str().unwrap();
-        let ns2 = units.iter().find(|u| u["key"] == "unit-2").unwrap()["identity"]["package_namespace"].as_str().unwrap();
+        let ns1 =
+            units.iter().find(|u| u["key"] == "unit-1").unwrap()["identity"]["package_namespace"]
+                .as_str()
+                .unwrap();
+        let ns2 =
+            units.iter().find(|u| u["key"] == "unit-2").unwrap()["identity"]["package_namespace"]
+                .as_str()
+                .unwrap();
         assert_ne!(ns1, ns2);
         assert_eq!(ns1, "path+file:///home/user/code/DataBucket/codegen");
         assert_eq!(ns2, "crates.io");
