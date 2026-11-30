@@ -18,6 +18,7 @@ pub(super) struct PlanRequest {
     pub(super) socket: Option<PathBuf>,
     pub(super) out_dir: Option<PathBuf>,
     pub(super) opt_level: Option<String>,
+    pub(super) filter: Vec<String>,
     pub(super) timing: bool,
     pub(super) cargo_build_args: Vec<String>,
 }
@@ -97,6 +98,9 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
             "--opt-level" => {
                 request.opt_level = Some(validate_opt_level(&next_value(&mut iter, arg)?)?);
             }
+            "--filter" => {
+                request.filter.push(next_value(&mut iter, arg)?);
+            }
             "--timing" => request.timing = true,
             other => {
                 if let Some(value) = other.strip_prefix("--emit-source-graph=") {
@@ -119,6 +123,9 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
                     request.out_dir = Some(PathBuf::from(value));
                 } else if let Some(value) = other.strip_prefix("--opt-level=") {
                     request.opt_level = Some(validate_opt_level(value)?);
+                } else if let Some(value) = other.strip_prefix("--filter=") {
+                    ensure!(!value.is_empty(), "--filter needs a rule");
+                    request.filter.push(value.to_owned());
                 } else {
                     request.cargo_build_args.push(arg.clone());
                 }
@@ -154,27 +161,34 @@ fn validate_opt_level(level: &str) -> Result<String> {
     Ok(level.to_owned())
 }
 
-pub(super) async fn execute_plan(
-    _args: &Args,
-    request: &PlanRequest,
-    config: &[String],
-    envs: Vec<(String, String)>,
-) -> Result<()> {
-    let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let host = discover_host_triple(&cargo_bin).await?;
-    let manifest_dir = manifest_working_dir(&request.cargo_build_args)?;
+fn has_explicit_target_arg(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--target" || arg.starts_with("--target="))
+}
 
-    let mut command = tokio::process::Command::new(&cargo_bin);
+async fn run_cargo_unit_graph(
+    cargo_bin: &str,
+    manifest_dir: &Path,
+    config: &[String],
+    envs: &[(String, String)],
+    cargo_build_args: &[String],
+    extra_target: Option<&str>,
+) -> Result<SerializedUnitGraph> {
+    let mut command = tokio::process::Command::new(cargo_bin);
     command
-        .current_dir(&manifest_dir)
-        .envs(envs)
+        .current_dir(manifest_dir)
+        .envs(envs.iter().cloned())
         .env("RUSTC_BOOTSTRAP", "1")
         .args(config)
         .arg("build")
         .arg("-Z")
         .arg("unstable-options")
         .arg("--unit-graph")
-        .args(&request.cargo_build_args);
+        .args(cargo_build_args);
+    if let Some(target) = extra_target {
+        command.arg("--target").arg(target);
+    }
     let output = command
         .output()
         .await
@@ -194,6 +208,53 @@ pub(super) async fn execute_plan(
         "unsupported Cargo `--unit-graph` schema version {}",
         graph.version
     );
+    Ok(graph)
+}
+
+pub(super) async fn execute_plan(
+    _args: &Args,
+    request: &PlanRequest,
+    config: &[String],
+    envs: Vec<(String, String)>,
+) -> Result<()> {
+    let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let host = discover_host_triple(&cargo_bin).await?;
+    let manifest_dir = manifest_working_dir(&request.cargo_build_args)?;
+
+    let mut graph = run_cargo_unit_graph(
+        &cargo_bin,
+        &manifest_dir,
+        config,
+        &envs,
+        &request.cargo_build_args,
+        None,
+    )
+    .await?;
+
+    // When emitting or compiling source graphs without an explicit `--target` or `.cargo/config`
+    // `build.target`, Cargo sets `platform: null` on target units as well as host tools. Re-query
+    // with `--target <host>` so target libraries/binaries carry `role: "target"` while build
+    // scripts and proc-macros stay `role: "host"`.
+    if (request.emit_source_graph.is_some() || request.compile_with.is_some())
+        && !has_explicit_target_arg(&request.cargo_build_args)
+        && host != "unknown"
+        && graph.roots.iter().any(|&idx| {
+            graph.units.get(idx).is_some_and(|u| {
+                u.platform.is_none()
+                    && !matches!(target_kind_str(&u.target), "proc-macro" | "build-script")
+            })
+        })
+    {
+        graph = run_cargo_unit_graph(
+            &cargo_bin,
+            &manifest_dir,
+            config,
+            &envs,
+            &request.cargo_build_args,
+            Some(&host),
+        )
+        .await?;
+    }
 
     print_plan_report(&graph, &host)?;
 
@@ -237,8 +298,8 @@ pub(super) async fn execute_plan(
                 compiler_client,
                 &socket,
                 out_dir,
-                request.opt_level.as_deref(),
-                request.timing,
+                request,
+                selected_roots.len(),
                 &emitted,
             )
             .await?;
@@ -520,6 +581,10 @@ fn build_language_roots(
     let mut roots = Vec::new();
     let mut language_units = HashSet::new();
     for language_name in ["core", "alloc"] {
+        // An explicit `alloc` language root in `ekod` requires `core` to be present first.
+        if language_name == "alloc" && roots.is_empty() {
+            break;
+        }
         let candidate = bootstrap_dir.join(language_name).join("src/lib.rs");
         let Ok(wanted) = candidate.canonicalize() else {
             continue;
@@ -574,6 +639,13 @@ fn effective_panic_strategy(unit: &SerializedUnit) -> &str {
     }
 }
 
+struct EmittedGraph {
+    root_key: String,
+    graph_path: PathBuf,
+    target_name: String,
+    target_triple: String,
+}
+
 #[cfg(test)]
 pub(super) fn emit_source_graphs_from_json(
     unit_graph_json: &[u8],
@@ -598,7 +670,31 @@ pub(super) fn emit_source_graphs_from_json(
     } else {
         graph.roots.clone()
     };
-    emit_source_graphs(&selected_roots, &graph, host, &inferred, out_dir)
+    Ok(
+        emit_source_graphs(&selected_roots, &graph, host, &inferred, out_dir)?
+            .into_iter()
+            .map(|item| (item.root_key, item.graph_path))
+            .collect(),
+    )
+}
+
+/// Backend cfgs that keep RustCrypto crates on their portable code paths when compiled
+/// against the `ekostd/bootstrap` language roots. Their aarch64 backends import NEON,
+/// AES, PMULL and SHA2 intrinsics (`vst1q_u8`, `vaeseq_u8`, `vsha256hq_u32`, `vaddq_u32`)
+/// that the bootstrap `core::arch::aarch64` does not provide. The cfg names and values are
+/// the ones each crate documents for forcing its software backend.
+fn bootstrap_portable_backend_cfg(package_name: &str, triple: &str) -> Vec<String> {
+    if !triple.starts_with("aarch64") {
+        return Vec::new();
+    }
+    let cfg: &[&str] = match package_name {
+        "aes" => &["aes_backend=\"soft\""],
+        "polyval" => &["polyval_backend=\"soft\""],
+        "chacha20" => &["chacha20_backend=\"soft\""],
+        "sha2" => &["sha2_backend=\"soft\""],
+        _ => &[],
+    };
+    cfg.iter().map(|entry| (*entry).to_owned()).collect()
 }
 
 #[allow(clippy::too_many_lines)]
@@ -608,7 +704,7 @@ fn emit_source_graphs(
     host: &str,
     bootstrap_dir: &Path,
     out_dir: &Path,
-) -> Result<Vec<(String, PathBuf)>> {
+) -> Result<Vec<EmittedGraph>> {
     fs::create_dir_all(out_dir).with_context(|| {
         format!(
             "creating source-graph output directory {}",
@@ -673,6 +769,7 @@ fn emit_source_graphs(
             } else {
                 Vec::new()
             };
+            let cfg = bootstrap_portable_backend_cfg(&pkg.name, &triple);
             let projected = json!({
                 "key": key,
                 "identity": {
@@ -688,7 +785,7 @@ fn emit_source_graphs(
                     "edition": unit.target.edition,
                     "panic_strategy": panic_strategy,
                     "features": features,
-                    "cfg": []
+                    "cfg": cfg
                 },
                 "crate_root": crate_root,
                 "generator": "none",
@@ -839,8 +936,18 @@ fn emit_source_graphs(
                 vec![],
             ));
 
-            let eko_pm_lib = bootstrap_dir.join("eko_proc_macro/src/lib.rs");
-            if eko_pm_lib.is_file() {
+            let eko_pm_lib = {
+                let direct = bootstrap_dir.join("eko_proc_macro/src/lib.rs");
+                if direct.is_file() {
+                    Some(direct)
+                } else {
+                    bootstrap_dir
+                        .parent()
+                        .map(|parent| parent.join("crates/eko-proc-macro/src/lib.rs"))
+                        .filter(|cand| cand.is_file())
+                }
+            };
+            if let Some(eko_pm_lib) = eko_pm_lib {
                 let pm_keys: Vec<String> = units_json
                     .iter()
                     .filter(|u| u["identity"]["kind"].as_str() == Some("proc-macro"))
@@ -873,17 +980,35 @@ fn emit_source_graphs(
                         }
                     }));
                     for pm_key in pm_keys {
-                        edges_json.push(json!({
-                            "from": pm_key,
-                            "extern_name": "proc_macro",
-                            "to": "sysroot-proc-macro",
-                            "kind": "rust",
-                            "role": "host"
-                        }));
+                        if !edges_json.iter().any(|e| {
+                            e["from"].as_str() == Some(pm_key.as_str())
+                                && e["extern_name"].as_str() == Some("proc_macro")
+                        }) {
+                            edges_json.push(json!({
+                                "from": pm_key,
+                                "extern_name": "proc_macro",
+                                "to": "sysroot-proc-macro",
+                                "kind": "rust",
+                                "role": "host"
+                            }));
+                        }
                     }
                 }
             }
 
+            let non_sysroot_keys: Vec<String> = units_json
+                .iter()
+                .filter(|u| {
+                    u["identity"]["package_namespace"].as_str() != Some("ps-rust-stdlib")
+                        && u["identity"]["role"].as_str() == Some(root_role)
+                        && u["identity"]["kind"].as_str() != Some("proc-macro")
+                })
+                .filter_map(|u| u["key"].as_str().map(str::to_owned))
+                .collect();
+
+            let is_freestanding = root_triple.ends_with("-none")
+                || root_triple.ends_with("-uefi")
+                || root_triple.contains("-none-");
             let std_lib = bootstrap_dir.join("std/src/lib.rs");
             let std_detect_lib = bootstrap_dir.join("std_detect/src/lib.rs");
             let unwind_lib = bootstrap_dir.join("unwind/src/lib.rs");
@@ -891,7 +1016,8 @@ fn emit_source_graphs(
             let rsw_core_lib = bootstrap_dir.join("rustc-std-workspace-core/lib.rs");
             let rsw_alloc_lib = bootstrap_dir.join("rustc-std-workspace-alloc/lib.rs");
             let cb_lib = bootstrap_dir.join("compiler-builtins/compiler-builtins/src/lib.rs");
-            if std_lib.is_file()
+            let std_registry_deps = if !is_freestanding
+                && std_lib.is_file()
                 && std_detect_lib.is_file()
                 && unwind_lib.is_file()
                 && panic_abort_lib.is_file()
@@ -899,192 +1025,247 @@ fn emit_source_graphs(
                 && rsw_alloc_lib.is_file()
                 && cb_lib.is_file()
             {
-                if let (Some(libc_lib), Some(hashbrown_lib), Some(cfg_if_lib), Some(demangle_lib)) = (
+                match (
                     find_cargo_registry_crate("libc-0.2."),
                     find_cargo_registry_crate("hashbrown-"),
                     find_cargo_registry_crate("cfg-if-1."),
                     find_cargo_registry_crate("rustc-demangle-0.1."),
                 ) {
-                    let non_sysroot_keys: Vec<String> = units_json
-                        .iter()
-                        .filter(|u| {
-                            u["identity"]["package_namespace"].as_str() != Some("ps-rust-stdlib")
-                                && u["identity"]["role"].as_str() == Some(root_role)
-                                && u["identity"]["kind"].as_str() != Some("proc-macro")
-                        })
-                        .filter_map(|u| u["key"].as_str().map(str::to_owned))
-                        .collect();
-
-                    units_json.push(make_sysroot_unit(
-                        "sysroot-std",
-                        "std",
-                        "std",
-                        &std_lib,
-                        root_role,
-                        &root_triple,
-                        vec![],
-                        vec!["backtrace_in_libstd"],
-                    ));
-                    units_json.push(make_sysroot_unit(
-                        "sysroot-std-detect",
-                        "std_detect",
-                        "std_detect",
-                        &std_detect_lib,
-                        root_role,
-                        &root_triple,
-                        vec![],
-                        vec![],
-                    ));
-                    units_json.push(make_sysroot_unit(
-                        "sysroot-unwind",
-                        "unwind",
-                        "unwind",
-                        &unwind_lib,
-                        root_role,
-                        &root_triple,
-                        vec![],
-                        vec![],
-                    ));
-                    units_json.push(make_sysroot_unit(
-                        "sysroot-panic-abort",
-                        "panic_abort",
-                        "panic_abort",
-                        &panic_abort_lib,
-                        root_role,
-                        &root_triple,
-                        vec![],
-                        vec![],
-                    ));
-                    units_json.push(make_sysroot_unit(
-                        "sysroot-rustc-std-workspace-core",
-                        "rustc-std-workspace-core",
-                        "rustc_std_workspace_core",
-                        &rsw_core_lib,
-                        root_role,
-                        &root_triple,
-                        vec![],
-                        vec![],
-                    ));
-                    units_json.push(make_sysroot_unit(
-                        "sysroot-rustc-std-workspace-alloc",
-                        "rustc-std-workspace-alloc",
-                        "rustc_std_workspace_alloc",
-                        &rsw_alloc_lib,
-                        root_role,
-                        &root_triple,
-                        vec![],
-                        vec![],
-                    ));
-                    units_json.push(make_sysroot_unit(
-                        "sysroot-compiler-builtins",
-                        "compiler_builtins",
-                        "compiler_builtins",
-                        &cb_lib,
-                        root_role,
-                        &root_triple,
-                        vec!["arch", "compiler-builtins", "default", "unmangled-names"],
-                        vec![],
-                    ));
-                    units_json.push(make_sysroot_unit(
-                        "sysroot-libc",
-                        "libc",
-                        "libc",
-                        &libc_lib,
-                        root_role,
-                        &root_triple,
-                        vec!["align", "rustc-dep-of-std"],
-                        vec![],
-                    ));
-                    units_json.push(make_sysroot_unit(
-                        "sysroot-hashbrown",
-                        "hashbrown",
-                        "hashbrown",
-                        &hashbrown_lib,
-                        root_role,
-                        &root_triple,
-                        vec![
-                            "alloc",
-                            "core",
-                            "nightly",
-                            "rustc-dep-of-std",
-                            "rustc-internal-api",
-                        ],
-                        vec![],
-                    ));
-                    units_json.push(make_sysroot_unit(
-                        "sysroot-cfg-if",
-                        "cfg-if",
-                        "cfg_if",
-                        &cfg_if_lib,
-                        root_role,
-                        &root_triple,
-                        vec!["core", "rustc-dep-of-std"],
-                        vec![],
-                    ));
-                    units_json.push(make_sysroot_unit(
-                        "sysroot-rustc-demangle",
-                        "rustc-demangle",
-                        "rustc_demangle",
-                        &demangle_lib,
-                        root_role,
-                        &root_triple,
-                        vec!["core", "rustc-dep-of-std"],
-                        vec![],
-                    ));
-
-                    for (from, extern_name, to) in [
-                        ("sysroot-std", "core", "sysroot-core"),
-                        ("sysroot-std", "alloc", "sysroot-alloc"),
-                        ("sysroot-std", "libc", "sysroot-libc"),
-                        ("sysroot-std", "hashbrown", "sysroot-hashbrown"),
-                        ("sysroot-std", "cfg_if", "sysroot-cfg-if"),
-                        ("sysroot-std", "rustc_demangle", "sysroot-rustc-demangle"),
-                        ("sysroot-std", "std_detect", "sysroot-std-detect"),
-                        ("sysroot-std", "unwind", "sysroot-unwind"),
-                        ("sysroot-std", "panic_abort", "sysroot-panic-abort"),
-                        (
-                            "sysroot-rustc-std-workspace-core",
-                            "core",
-                            "sysroot-core",
-                        ),
-                        (
-                            "sysroot-rustc-std-workspace-alloc",
-                            "alloc",
-                            "sysroot-alloc",
-                        ),
-                        (
-                            "sysroot-compiler-builtins",
-                            "core",
-                            "sysroot-rustc-std-workspace-core",
-                        ),
-                        ("sysroot-libc", "core", "sysroot-rustc-std-workspace-core"),
-                        ("sysroot-hashbrown", "core", "sysroot-rustc-std-workspace-core"),
-                        (
-                            "sysroot-hashbrown",
-                            "alloc",
-                            "sysroot-rustc-std-workspace-alloc",
-                        ),
-                        ("sysroot-cfg-if", "core", "sysroot-rustc-std-workspace-core"),
-                        (
-                            "sysroot-rustc-demangle",
-                            "core",
-                            "sysroot-rustc-std-workspace-core",
-                        ),
-                    ] {
-                        edges_json.push(json!({
-                            "from": from,
-                            "extern_name": extern_name,
-                            "to": to,
-                            "kind": "rust",
-                            "role": root_role
-                        }));
+                    (Some(libc_lib), Some(hashbrown_lib), Some(cfg_if_lib), Some(demangle_lib)) => {
+                        Some((libc_lib, hashbrown_lib, cfg_if_lib, demangle_lib))
                     }
+                    _ => None,
+                }
+            } else {
+                None
+            };
 
-                    for u_key in non_sysroot_keys {
+            if let Some((libc_lib, hashbrown_lib, cfg_if_lib, demangle_lib)) = std_registry_deps {
+                units_json.push(make_sysroot_unit(
+                    "sysroot-std",
+                    "std",
+                    "std",
+                    &std_lib,
+                    root_role,
+                    &root_triple,
+                    vec![],
+                    vec!["backtrace_in_libstd"],
+                ));
+                units_json.push(make_sysroot_unit(
+                    "sysroot-std-detect",
+                    "std_detect",
+                    "std_detect",
+                    &std_detect_lib,
+                    root_role,
+                    &root_triple,
+                    vec![],
+                    vec![],
+                ));
+                units_json.push(make_sysroot_unit(
+                    "sysroot-unwind",
+                    "unwind",
+                    "unwind",
+                    &unwind_lib,
+                    root_role,
+                    &root_triple,
+                    vec![],
+                    vec![],
+                ));
+                units_json.push(make_sysroot_unit(
+                    "sysroot-panic-abort",
+                    "panic_abort",
+                    "panic_abort",
+                    &panic_abort_lib,
+                    root_role,
+                    &root_triple,
+                    vec![],
+                    vec![],
+                ));
+                units_json.push(make_sysroot_unit(
+                    "sysroot-rustc-std-workspace-core",
+                    "rustc-std-workspace-core",
+                    "rustc_std_workspace_core",
+                    &rsw_core_lib,
+                    root_role,
+                    &root_triple,
+                    vec![],
+                    vec![],
+                ));
+                units_json.push(make_sysroot_unit(
+                    "sysroot-rustc-std-workspace-alloc",
+                    "rustc-std-workspace-alloc",
+                    "rustc_std_workspace_alloc",
+                    &rsw_alloc_lib,
+                    root_role,
+                    &root_triple,
+                    vec![],
+                    vec![],
+                ));
+                units_json.push(make_sysroot_unit(
+                    "sysroot-compiler-builtins",
+                    "compiler_builtins",
+                    "compiler_builtins",
+                    &cb_lib,
+                    root_role,
+                    &root_triple,
+                    vec!["arch", "compiler-builtins", "default", "unmangled-names"],
+                    vec![],
+                ));
+                units_json.push(make_sysroot_unit(
+                    "sysroot-libc",
+                    "libc",
+                    "libc",
+                    &libc_lib,
+                    root_role,
+                    &root_triple,
+                    vec!["align", "rustc-dep-of-std"],
+                    vec![],
+                ));
+                units_json.push(make_sysroot_unit(
+                    "sysroot-hashbrown",
+                    "hashbrown",
+                    "hashbrown",
+                    &hashbrown_lib,
+                    root_role,
+                    &root_triple,
+                    vec![
+                        "alloc",
+                        "core",
+                        "nightly",
+                        "rustc-dep-of-std",
+                        "rustc-internal-api",
+                    ],
+                    vec![],
+                ));
+                units_json.push(make_sysroot_unit(
+                    "sysroot-cfg-if",
+                    "cfg-if",
+                    "cfg_if",
+                    &cfg_if_lib,
+                    root_role,
+                    &root_triple,
+                    vec!["core", "rustc-dep-of-std"],
+                    vec![],
+                ));
+                units_json.push(make_sysroot_unit(
+                    "sysroot-rustc-demangle",
+                    "rustc-demangle",
+                    "rustc_demangle",
+                    &demangle_lib,
+                    root_role,
+                    &root_triple,
+                    vec!["core", "rustc-dep-of-std"],
+                    vec![],
+                ));
+
+                // `sysroot-core` and `sysroot-alloc` are declared in `language_roots`; `ekod`
+                // forbids package dependency edges touching language declaration units and wires
+                // `core` and `alloc` automatically for every non-core unit.
+                for (from, extern_name, to) in [
+                    ("sysroot-std", "compiler_builtins", "sysroot-compiler-builtins"),
+                    ("sysroot-std", "libc", "sysroot-libc"),
+                    ("sysroot-std", "hashbrown", "sysroot-hashbrown"),
+                    ("sysroot-std", "cfg_if", "sysroot-cfg-if"),
+                    ("sysroot-std", "rustc_demangle", "sysroot-rustc-demangle"),
+                    ("sysroot-std", "std_detect", "sysroot-std-detect"),
+                    ("sysroot-std", "unwind", "sysroot-unwind"),
+                    ("sysroot-std", "panic_abort", "sysroot-panic-abort"),
+                    (
+                        "sysroot-compiler-builtins",
+                        "core",
+                        "sysroot-rustc-std-workspace-core",
+                    ),
+                    ("sysroot-libc", "core", "sysroot-rustc-std-workspace-core"),
+                    ("sysroot-hashbrown", "core", "sysroot-rustc-std-workspace-core"),
+                    (
+                        "sysroot-hashbrown",
+                        "alloc",
+                        "sysroot-rustc-std-workspace-alloc",
+                    ),
+                    ("sysroot-cfg-if", "core", "sysroot-rustc-std-workspace-core"),
+                    (
+                        "sysroot-rustc-demangle",
+                        "core",
+                        "sysroot-rustc-std-workspace-core",
+                    ),
+                ] {
+                    edges_json.push(json!({
+                        "from": from,
+                        "extern_name": extern_name,
+                        "to": to,
+                        "kind": "rust",
+                        "role": root_role
+                    }));
+                }
+
+                for u_key in non_sysroot_keys {
+                    if !edges_json.iter().any(|e| {
+                        e["from"].as_str() == Some(u_key.as_str())
+                            && e["extern_name"].as_str() == Some("std")
+                    }) {
                         edges_json.push(json!({
                             "from": u_key,
                             "extern_name": "std",
                             "to": "sysroot-std",
+                            "kind": "rust",
+                            "role": root_role
+                        }));
+                    }
+                }
+            } else {
+                // `#![no_std]` / bare-metal / UEFI bootstrap: `core` and `alloc` are supplied via
+                // `language_roots` (so `ekod` forbids edges touching `sysroot-core`/`sysroot-alloc`
+                // and injects both automatically). Wire `compiler_builtins` when present so target
+                // binaries emit and link intrinsic symbols (`memcpy`, `memset`, `memmove`, `memcmp`).
+                let eko_cb_lib = bootstrap_dir.join("compiler_builtins/src/lib.rs");
+                let cb_spec = if eko_cb_lib.is_file() {
+                    Some((eko_cb_lib, Vec::new()))
+                } else if cb_lib.is_file() {
+                    Some((
+                        cb_lib,
+                        vec!["arch", "compiler-builtins", "default", "unmangled-names"],
+                    ))
+                } else {
+                    None
+                };
+                let existing_cb_key = units_json
+                    .iter()
+                    .find(|u| {
+                        u["identity"]["crate_name"].as_str() == Some("compiler_builtins")
+                            && u["identity"]["role"].as_str() == Some(root_role)
+                            && u["identity"]["target_triple"].as_str()
+                                == Some(root_triple.as_str())
+                    })
+                    .and_then(|u| u["key"].as_str().map(str::to_owned));
+                let cb_unit_key = if let Some(existing) = existing_cb_key {
+                    Some(existing)
+                } else if let Some((cb_path, cb_features)) = cb_spec {
+                    units_json.push(make_sysroot_unit(
+                        "sysroot-compiler-builtins",
+                        "compiler_builtins",
+                        "compiler_builtins",
+                        &cb_path,
+                        root_role,
+                        &root_triple,
+                        cb_features,
+                        vec![],
+                    ));
+                    Some("sysroot-compiler-builtins".to_owned())
+                } else {
+                    None
+                };
+                if let Some(cb_key) = cb_unit_key {
+                    if root_key != cb_key
+                        && non_sysroot_keys.iter().any(|k| k == &root_key)
+                        && !edges_json.iter().any(|e| {
+                            e["from"].as_str() == Some(root_key.as_str())
+                                && e["extern_name"].as_str() == Some("compiler_builtins")
+                        })
+                    {
+                        edges_json.push(json!({
+                            "from": root_key,
+                            "extern_name": "compiler_builtins",
+                            "to": cb_key,
                             "kind": "rust",
                             "role": root_role
                         }));
@@ -1106,7 +1287,13 @@ fn emit_source_graphs(
         fs::write(&graph_path, body)
             .with_context(|| format!("writing source-graph {}", graph_path.display()))?;
         println!("SOURCE-GRAPH root={root_key} path={}", graph_path.display());
-        emitted.push((root_key, graph_path));
+        let (_, root_triple) = unit_role_and_triple(root_unit, host);
+        emitted.push(EmittedGraph {
+            root_key,
+            graph_path,
+            target_name: root_unit.target.name.clone(),
+            target_triple: root_triple,
+        });
     }
     Ok(emitted)
 }
@@ -1216,20 +1403,74 @@ fn reported_function_objects(stdout: &[u8]) -> Result<usize> {
     bail!("missing function_objects table in compiler receipt")
 }
 
+fn find_published_source_image(obj_dir: &Path, stdout: &[u8]) -> Option<PathBuf> {
+    if let Ok(text) = std::str::from_utf8(stdout) {
+        for line in text.lines() {
+            if let Some(raw_path) = line.strip_prefix("source_graph_image: ") {
+                let path = PathBuf::from(raw_path.trim());
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    let entries = fs::read_dir(obj_dir).ok()?;
+    let mut found: Option<PathBuf> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let Some(hex_suffix) = name_str.strip_prefix("source-image.") else {
+            continue;
+        };
+        if hex_suffix.is_empty() || !hex_suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_file() {
+            found = Some(path);
+            break;
+        }
+    }
+    found
+}
+
+fn install_linked_image(src: &Path, dest: &Path, root_key: &str) -> Result<()> {
+    if dest.exists() {
+        let _ = fs::remove_file(dest);
+    }
+    fs::copy(src, dest).with_context(|| {
+        format!(
+            "copying linked image {} to {}",
+            src.display(),
+            dest.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dest, fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("setting executable mode on {}", dest.display()))?;
+    }
+    println!("LINKED-IMAGE root={root_key} path={}", dest.display());
+    Ok(())
+}
+
 async fn compile_emitted_graphs(
     compiler_client: &Path,
     socket: &Path,
     out_dir: &Path,
-    opt_level: Option<&str>,
-    timing: bool,
-    emitted: &[(String, PathBuf)],
+    request: &PlanRequest,
+    roots_count: usize,
+    emitted: &[EmittedGraph],
 ) -> Result<()> {
     fs::create_dir_all(out_dir)
         .with_context(|| format!("creating compile output directory {}", out_dir.display()))?;
     let mut rows = Vec::with_capacity(emitted.len());
     let mut failures = Vec::new();
 
-    for (root_key, graph_path) in emitted {
+    for item in emitted {
+        let root_key = &item.root_key;
+        let graph_path = &item.graph_path;
         let safe_name = root_key.replace(['/', ':', '@'], "_");
         let obj_dir = out_dir.join(format!("obj-{safe_name}"));
         fs::create_dir(&obj_dir).with_context(|| {
@@ -1241,13 +1482,17 @@ async fn compile_emitted_graphs(
         let started = Instant::now();
         let mut command = tokio::process::Command::new(compiler_client);
         command.arg("--socket").arg(socket).arg("compile");
-        if let Some(level) = opt_level {
+        if let Some(level) = request.opt_level.as_deref() {
             command.arg(format!("-{level}"));
         }
-        if timing {
+        for rule in &request.filter {
+            command.arg("--filter").arg(rule);
+        }
+        if request.timing {
             command.arg("--timing");
         }
         command
+            .arg("--function-objects")
             .arg(format!("--source-graph={}", graph_path.display()))
             .arg("--target")
             .arg(format!("dir={}", obj_dir.display()));
@@ -1279,6 +1524,28 @@ async fn compile_emitted_graphs(
             failures.push(format!("{root_key} ({status})"));
         } else if let Some(err) = receipt_err {
             failures.push(format!("{root_key} ({err})"));
+        } else if let Some(image_path) = find_published_source_image(&obj_dir, &output.stdout) {
+            if item.target_triple.ends_with("-uefi") {
+                let efi_name = if Path::new(&item.target_name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("efi"))
+                {
+                    item.target_name.clone()
+                } else {
+                    format!("{}.efi", item.target_name)
+                };
+                let efi_dest = out_dir.join(efi_name);
+                install_linked_image(&image_path, &efi_dest, root_key)?;
+                if roots_count == 1 {
+                    let boot_dest = out_dir.join("BOOTAA64.EFI");
+                    if boot_dest != efi_dest {
+                        install_linked_image(&image_path, &boot_dest, root_key)?;
+                    }
+                }
+            } else {
+                let bin_dest = out_dir.join(&item.target_name);
+                install_linked_image(&image_path, &bin_dest, root_key)?;
+            }
         }
     }
 
