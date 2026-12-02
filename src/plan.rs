@@ -762,22 +762,61 @@ struct TargetCodegen<'a> {
 /// root to its library unit by cfg, so those units must keep exactly the cfg the language root
 /// declares. They still receive the codegen flags.
 fn apply_target_codegen(unit: &mut Value, codegen: &TargetCodegen<'_>, with_cfg: bool) {
-    if unit["identity"]["role"].as_str() != Some("target") {
-        return;
-    }
-    if let Some(cpu) = codegen.target_cpu {
-        if codegen.cpu_flag {
-            if let Some(flags) = unit["semantics"]["rustflags"].as_array_mut() {
-                flags.push(json!(format!("-Ctarget-cpu={cpu}")));
+    let is_target = unit["identity"]["role"].as_str() == Some("target");
+    if is_target {
+        if let Some(cpu) = codegen.target_cpu {
+            if codegen.cpu_flag {
+                if let Some(flags) = unit["semantics"]["rustflags"].as_array_mut() {
+                    flags.push(json!(format!("-Ctarget-cpu={cpu}")));
+                }
+            }
+            if with_cfg {
+                let cpu_cfg = json!(format!("eko_cpu=\"{cpu}\""));
+                if let Some(cfg) = unit["identity"]["cfg"].as_array_mut() {
+                    cfg.push(cpu_cfg.clone());
+                }
+                if let Some(cfg) = unit.get_mut("cfg").and_then(Value::as_array_mut) {
+                    cfg.push(cpu_cfg);
+                }
             }
         }
-        if with_cfg && let Some(cfg) = unit["identity"]["cfg"].as_array_mut() {
-            cfg.push(json!(format!("eko_cpu=\"{cpu}\"")));
+        if let Some(flags) = unit["semantics"]["rustflags"].as_array_mut() {
+            flags.extend(codegen.rustflags.iter().map(|flag| json!(flag)));
         }
     }
+    canonicalize_unit_cfg(unit);
     if let Some(flags) = unit["semantics"]["rustflags"].as_array_mut() {
-        for flag in codegen.rustflags {
-            flags.push(json!(flag));
+        coalesce_codegen_flags(flags);
+    }
+}
+
+fn canonicalize_unit_cfg(unit: &mut Value) {
+    fn sort_cfg(cfg: &mut Vec<Value>) {
+        cfg.sort_unstable_by(|a, b| a.as_str().cmp(&b.as_str()));
+        cfg.dedup();
+    }
+    if let Some(cfg) = unit["identity"]["cfg"].as_array_mut() {
+        sort_cfg(cfg);
+    }
+    if let Some(cfg) = unit.get_mut("cfg").and_then(Value::as_array_mut) {
+        sort_cfg(cfg);
+    }
+}
+
+// Keep flag order and repeated options (notably link-arg), but use the
+// single-token spelling expected by source-graph compiler semantics.
+fn coalesce_codegen_flags(flags: &mut Vec<Value>) {
+    let mut input = std::mem::take(flags).into_iter().peekable();
+    while let Some(flag) = input.next() {
+        if flag.as_str() == Some("-C")
+            && let Some(opt) = input.peek().and_then(Value::as_str)
+            && !opt.is_empty()
+            && !opt.starts_with('-')
+        {
+            flags.push(json!(format!("-C{opt}")));
+            input.next();
+        } else {
+            flags.push(flag);
         }
     }
 }
@@ -1846,6 +1885,69 @@ mod tests {
     }
 
     #[test]
+    fn target_codegen_canonicalizes_cfg_and_split_flags() {
+        let mut unit = json!({
+            "identity": {
+                "role": "target",
+                "cfg": ["sha2_backend=\"soft\"", "eko_cpu=\"graviton3\"", "sha2_backend=\"soft\""]
+            },
+            "cfg": ["sha2_backend=\"soft\"", "sha2_backend=\"soft\""],
+            "semantics": { "rustflags": ["-Cpanic=abort"] }
+        });
+        let rustflags = [
+            "-C",
+            "link-arg=--image-base=0x400000",
+            "-Clink-arg=--gc-sections",
+            "-L",
+            "native=/some/lib",
+            "-C",
+            "link-arg=--image-base=0x400000",
+        ]
+        .map(str::to_owned);
+        let codegen = TargetCodegen {
+            target_cpu: Some("graviton3"),
+            cpu_flag: true,
+            rustflags: &rustflags,
+        };
+        apply_target_codegen(&mut unit, &codegen, true);
+        let expected_cfg = json!(["eko_cpu=\"graviton3\"", "sha2_backend=\"soft\""]);
+        assert_eq!(unit["identity"]["cfg"], expected_cfg);
+        assert_eq!(unit["cfg"], expected_cfg);
+        assert_eq!(
+            unit["semantics"]["rustflags"],
+            json!([
+                "-Cpanic=abort",
+                "-Ctarget-cpu=graviton3",
+                "-Clink-arg=--image-base=0x400000",
+                "-Clink-arg=--gc-sections",
+                "-L",
+                "native=/some/lib",
+                "-Clink-arg=--image-base=0x400000"
+            ])
+        );
+    }
+
+    #[test]
+    fn canonicalization_preserves_host_and_missing_codegen_operand() {
+        let mut unit = json!({
+            "identity": { "role": "host", "cfg": ["z", "a", "a"] },
+            "semantics": { "rustflags": ["-C", "-L", "native=/some/lib", "-C"] }
+        });
+        let codegen = TargetCodegen {
+            target_cpu: Some("graviton3"),
+            cpu_flag: true,
+            rustflags: &["-Copt-level=3".to_owned()],
+        };
+        apply_target_codegen(&mut unit, &codegen, true);
+        assert_eq!(unit["identity"]["cfg"], json!(["a", "z"]));
+        assert!(unit.get("cfg").is_none());
+        assert_eq!(
+            unit["semantics"]["rustflags"],
+            json!(["-C", "-L", "native=/some/lib", "-C"])
+        );
+    }
+
+    #[test]
     fn language_units_keep_empty_cfg_with_target_cpu() {
         let tmp = std::env::temp_dir().join(format!(
             "cargo_vip_plan_lang_cfg_test_{}",
@@ -1891,7 +1993,7 @@ mod tests {
         let codegen = TargetCodegen {
             target_cpu: Some("graviton4"),
             cpu_flag: true,
-            rustflags: &[],
+            rustflags: &["-C".to_owned(), "link-arg=--image-base=0x400000".to_owned()],
         };
         let emitted = emit_source_graphs(
             &graph.roots,
@@ -1923,6 +2025,10 @@ mod tests {
         }
         let app = units.iter().find(|u| u["key"] == "unit-2").unwrap();
         assert_eq!(app["identity"]["cfg"], json!(["eko_cpu=\"graviton4\""]));
+        assert_eq!(
+            app["semantics"]["rustflags"],
+            json!(["-Cpanic=abort", "-Ctarget-cpu=graviton4", "-Clink-arg=--image-base=0x400000"])
+        );
         assert!(
             app["semantics"]["rustflags"]
                 .as_array()
