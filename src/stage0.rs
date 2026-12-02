@@ -190,7 +190,9 @@ fn wrapper(spec: &OsStr, rustc: Option<OsString>, rest: Vec<OsString>) -> i32 {
             // The language crates define the hooks the compiler front end expects. Which of them
             // this compiler accepts was probed once by the driver (`<roots>/probes/<name>.rs`).
             for feature in &spec.features {
-                command.arg("--check-cfg").arg(format!("cfg({})", feature.name));
+                command
+                    .arg("--check-cfg")
+                    .arg(format!("cfg({})", feature.name));
                 if feature.accepted {
                     command.arg("--cfg").arg(&feature.name);
                 }
@@ -270,9 +272,9 @@ fn rules(
         && args.first().is_some_and(|arg| arg == "-")
         && prints
         && crate_name == "___"
-        && !args.iter().any(|arg| {
-            arg.starts_with("--emit") || arg == "--extern" || arg.ends_with(".rs")
-        });
+        && !args
+            .iter()
+            .any(|arg| arg.starts_with("--emit") || arg == "--extern" || arg.ends_with(".rs"));
     if host_probe {
         return Ok(Unit::Unchanged);
     }
@@ -294,7 +296,10 @@ fn rules(
         last => {
             return Err(format!(
                 "panic=abort is required for every unit, got {} ({probe_or_package})",
-                last.map_or_else(|| "no -C panic".to_owned(), |panic| format!("panic={panic}"))
+                last.map_or_else(
+                    || "no -C panic".to_owned(),
+                    |panic| format!("panic={panic}")
+                )
             ));
         }
     }
@@ -503,7 +508,10 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
         if arg == flag {
             return iter.next().map(String::as_str);
         }
-        if let Some(value) = arg.strip_prefix(flag).and_then(|rest| rest.strip_prefix('=')) {
+        if let Some(value) = arg
+            .strip_prefix(flag)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
             return Some(value);
         }
     }
@@ -633,14 +641,17 @@ impl Cargo<'_> {
             .current_dir(self.manifest_dir)
             .envs(self.envs.iter().cloned())
             .args(self.config)
-            .args(["metadata", "--format-version", "1", "--no-deps", "--offline"]);
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--no-deps",
+                "--offline",
+            ]);
         if let Some(manifest) = flag_value(cargo_args, "--manifest-path") {
             command.arg("--manifest-path").arg(manifest);
         }
-        let output = command
-            .output()
-            .await
-            .context("running `cargo metadata`")?;
+        let output = command.output().await.context("running `cargo metadata`")?;
         ensure!(
             output.status.success(),
             "cargo metadata exit {}: {}",
@@ -678,7 +689,9 @@ async fn language_features(roots: &Path, logs: &Path) -> Result<Vec<LanguageFeat
     match fs::read_dir(&probes) {
         Ok(entries) => {
             for entry in entries {
-                let path = entry.with_context(|| format!("reading {}", probes.display()))?.path();
+                let path = entry
+                    .with_context(|| format!("reading {}", probes.display()))?
+                    .path();
                 if path.extension().is_some_and(|extension| extension == "rs") {
                     files.push(path);
                 }
@@ -698,8 +711,22 @@ async fn language_features(roots: &Path, logs: &Path) -> Result<Vec<LanguageFeat
             .with_context(|| format!("{} has no UTF-8 name", file.display()))?
             .to_owned();
         let output = tokio::process::Command::new(&rustc)
-            .args(["--crate-name", "probe", "--crate-type", "lib", "--edition", "2024"])
-            .args(["--emit", "metadata", "--sysroot", "/dev/null", "-Cpanic=abort", "-o"])
+            .args([
+                "--crate-name",
+                "probe",
+                "--crate-type",
+                "lib",
+                "--edition",
+                "2024",
+            ])
+            .args([
+                "--emit",
+                "metadata",
+                "--sysroot",
+                "/dev/null",
+                "-Cpanic=abort",
+                "-o",
+            ])
             .arg(logs.join(format!("probe-{name}.rmeta")))
             .arg(&file)
             .env("RUSTC_BOOTSTRAP", "1")
@@ -708,7 +735,10 @@ async fn language_features(roots: &Path, logs: &Path) -> Result<Vec<LanguageFeat
             .await
             .with_context(|| format!("running `{rustc}` on {}", file.display()))?;
         let accepted = output.status.success();
-        report.push_str(&format!("{name}: {}\n", if accepted { "accepted" } else { "not accepted" }));
+        report.push_str(&format!(
+            "{name}: {}\n",
+            if accepted { "accepted" } else { "not accepted" }
+        ));
         if !accepted {
             report.push_str(&String::from_utf8_lossy(&output.stderr));
         }
@@ -751,8 +781,7 @@ async fn drive(request: &Request, config: &[String], envs: &[(String, String)]) 
         manifest_dir: &manifest_dir,
         config,
         envs,
-        wrapper: std::env::current_exe()
-            .context("locating this executable for RUSTC_WRAPPER")?,
+        wrapper: std::env::current_exe().context("locating this executable for RUSTC_WRAPPER")?,
     };
 
     // The graph cargo would build, with every platform-specific and dev-only edge already
@@ -811,7 +840,12 @@ async fn drive(request: &Request, config: &[String], envs: &[(String, String)]) 
         features: features.clone(),
     };
     let status = cargo
-        .run(&lang_args, &unpinned, create(&lang_stdout)?, create(&lang_log)?)
+        .run(
+            &lang_args,
+            &unpinned,
+            create(&lang_stdout)?,
+            create(&lang_log)?,
+        )
         .await?;
     ensure!(
         status.success(),
@@ -854,9 +888,10 @@ async fn drive(request: &Request, config: &[String], envs: &[(String, String)]) 
     }
 
     // Survey mode.
-    let explicit_format = request.cargo_args.iter().any(|arg| {
-        arg == "--message-format" || arg.starts_with("--message-format=")
-    });
+    let explicit_format = request
+        .cargo_args
+        .iter()
+        .any(|arg| arg == "--message-format" || arg.starts_with("--message-format="));
     if !explicit_format {
         args.push("--message-format".to_owned());
         args.push("short".to_owned());
@@ -874,11 +909,20 @@ async fn drive(request: &Request, config: &[String], envs: &[(String, String)]) 
         &fs::read(&log).with_context(|| format!("reading {}", log.display()))?,
     )
     .into_owned();
-    let pins = spec.language.iter().map(|crate_| crate_.name.as_str()).collect::<Vec<_>>().join(",");
+    let pins = spec
+        .language
+        .iter()
+        .map(|crate_| crate_.name.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
     let header = format!(
         "language packages ({}) build: exit 0 (pins: {pins})\n{label} check{} on {host}: exit {} in {seconds}s\n",
         spec.packages(),
-        if request.keep_going { " --keep-going" } else { "" },
+        if request.keep_going {
+            " --keep-going"
+        } else {
+            ""
+        },
         exit_text(status)
     );
     let summary = header + &survey_summary(&text, &host_tools);
@@ -992,13 +1036,16 @@ fn language_crates(roots: &Path) -> Result<Vec<LanguageCrate>> {
         .iter()
         .map(|name| {
             let dir = roots.join(name).canonicalize().with_context(|| {
-                format!("--language-roots {}: no `{name}` directory", roots.display())
+                format!(
+                    "--language-roots {}: no `{name}` directory",
+                    roots.display()
+                )
             })?;
             let manifest = dir.join("Cargo.toml");
             let text = fs::read_to_string(&manifest)
                 .with_context(|| format!("reading {}", manifest.display()))?;
-            let value: toml::Value = toml::from_str(&text)
-                .with_context(|| format!("parsing {}", manifest.display()))?;
+            let value: toml::Value =
+                toml::from_str(&text).with_context(|| format!("parsing {}", manifest.display()))?;
             let package = value
                 .get("package")
                 .and_then(|package| package.get("name"))
@@ -1098,10 +1145,18 @@ fn is_unit_of(unit: &str, package: &str) -> bool {
 /// language rlibs, so a unit whose fingerprint files are all older than the newest of them was
 /// built against a previous build of them: its fingerprint directory is removed, which is how
 /// cargo itself marks a unit as never built, and cargo rebuilds exactly those.
-fn mark_stale_units(language: &[LanguageCrate], logs: &Path, label: &str, host: &str) -> Result<()> {
+fn mark_stale_units(
+    language: &[LanguageCrate],
+    logs: &Path,
+    label: &str,
+    host: &str,
+) -> Result<()> {
     let mut newest = SystemTime::UNIX_EPOCH;
     for crate_ in language {
-        let rlib = crate_.rlib.as_deref().context("a language rlib is not pinned")?;
+        let rlib = crate_
+            .rlib
+            .as_deref()
+            .context("a language rlib is not pinned")?;
         let modified = fs::metadata(rlib)
             .and_then(|metadata| metadata.modified())
             .with_context(|| format!("reading the time of {}", rlib.display()))?;
@@ -1322,7 +1377,10 @@ fn error_message(line: &str) -> Option<&str> {
                 rest = &code[digits + 1..];
             }
         }
-        if let Some(message) = rest.strip_prefix(": ").filter(|message| !message.is_empty()) {
+        if let Some(message) = rest
+            .strip_prefix(": ")
+            .filter(|message| !message.is_empty())
+        {
             return Some(message);
         }
         from += at + "error".len();
@@ -1394,11 +1452,13 @@ mod tests {
                 .iter()
                 .map(|name| LanguageCrate {
                     name: (*name).to_owned(),
-                    package: format!("eko-{}", name.replace('_', "-")),
+                    package: format!("lang-{}", name.replace('_', "-")),
                     dir: roots.join(name),
-                    rlib: pinned.then(|| PathBuf::from(format!("/t/release/deps/lib{name}-0.rlib"))),
+                    rlib: pinned
+                        .then(|| PathBuf::from(format!("/t/release/deps/lib{name}-0.rlib"))),
                 })
                 .collect(),
+            features: Vec::new(),
         }
     }
 
@@ -1421,13 +1481,26 @@ mod tests {
 
     #[test]
     fn an_ordinary_unit_gets_exactly_the_pinned_rlibs() {
-        let mut args = unit_args(&["--extern", "core=/elsewhere/libcore.rlib", "--extern", "dep2=/x"]);
+        let mut args = unit_args(&[
+            "--extern",
+            "core=/elsewhere/libcore.rlib",
+            "--extern",
+            "dep2=/x",
+        ]);
         let unit = rules(&spec(true), &mut args, "dep", Some(Path::new("/src/dep"))).unwrap();
         assert_eq!(unit, Unit::Ordinary);
         assert!(!args.iter().any(|arg| arg.contains("/elsewhere/")));
         assert!(args.iter().any(|arg| arg == "dep2=/x"));
-        assert!(args.iter().any(|arg| arg == "core=/t/release/deps/libcore-0.rlib"));
-        assert_eq!(args.iter().filter(|arg| *arg == "dependency=/t/release/deps").count(), 1);
+        assert!(
+            args.iter()
+                .any(|arg| arg == "core=/t/release/deps/libcore-0.rlib")
+        );
+        assert_eq!(
+            args.iter()
+                .filter(|arg| *arg == "dependency=/t/release/deps")
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -1436,27 +1509,50 @@ mod tests {
             rules(&spec(true), args, package, Some(Path::new(dir))).unwrap_err()
         };
         let mut two = unit_args(&["--sysroot=/dev/null"]);
-        assert!(refusal(&mut two, "dep", "/src/dep").starts_with("expected exactly one --sysroot, got 2"));
+        assert!(
+            refusal(&mut two, "dep", "/src/dep")
+                .starts_with("expected exactly one --sysroot, got 2")
+        );
         let mut unwinding = unit_args(&["-Cpanic=unwind"]);
         assert!(refusal(&mut unwinding, "dep", "/src/dep").starts_with("panic=abort is required"));
         let mut proc_macro = unit_args(&["--crate-type", "proc-macro"]);
-        assert_eq!(refusal(&mut proc_macro, "dep", "/src/dep"), "proc macro in the graph (dep)");
+        assert_eq!(
+            refusal(&mut proc_macro, "dep", "/src/dep"),
+            "proc macro in the graph (dep)"
+        );
         let mut test = unit_args(&["--test"]);
-        assert_eq!(refusal(&mut test, "dep", "/src/dep"), "test harness links std (dep)");
+        assert_eq!(
+            refusal(&mut test, "dep", "/src/dep"),
+            "test harness links std (dep)"
+        );
         let mut impostor = unit_args(&[]);
-        assert!(refusal(&mut impostor, "eko-core", "/src/dep").contains("the language crates are exactly"));
+        assert!(
+            refusal(&mut impostor, "lang-core", "/src/dep")
+                .contains("the language crates are exactly")
+        );
         let mut unpinned = unit_args(&[]);
         assert!(
-            rules(&spec(false), &mut unpinned, "dep", Some(Path::new("/src/dep")))
-                .unwrap_err()
-                .starts_with("no core rlib is pinned for dep")
+            rules(
+                &spec(false),
+                &mut unpinned,
+                "dep",
+                Some(Path::new("/src/dep"))
+            )
+            .unwrap_err()
+            .starts_with("no core rlib is pinned for dep")
         );
     }
 
     #[test]
     fn a_language_crate_is_recognised_by_package_and_directory() {
         let mut args = unit_args(&[]);
-        let unit = rules(&spec(false), &mut args, "eko-alloc", Some(Path::new("/roots/alloc"))).unwrap();
+        let unit = rules(
+            &spec(false),
+            &mut args,
+            "lang-alloc",
+            Some(Path::new("/roots/alloc")),
+        )
+        .unwrap();
         assert_eq!(unit, Unit::Language);
         assert!(!args.iter().any(|arg| arg == "--extern"));
     }
@@ -1465,7 +1561,11 @@ mod tests {
     fn the_survey_reads_failures_refusals_and_codes() {
         let log = "    Checking dep v0.1.0\n   Compiling other v1.0.0\nsrc/a.rs:1:1: error[E0463]: can't find crate for `alloc`\ncargo vip stage0: refused: build script in the graph (zstd-sys)\nerror: could not compile `dep` (lib) due to 2 previous errors\nerror: could not compile `zstd-sys` (build script)\n";
         let summary = survey_summary(log, &[]);
-        assert!(summary.starts_with("units started: 2\nunits failed: 2\ntotal errors in failed units: 2\n"));
+        assert!(
+            summary.starts_with(
+                "units started: 2\nunits failed: 2\ntotal errors in failed units: 2\n"
+            )
+        );
         assert!(summary.contains("\n2\tdep (lib)\n0\tzstd-sys (build script)\n"));
         assert!(summary.contains("== wrapper refusals\n1\tbuild script in the graph\n"));
         assert!(summary.contains("== error codes\n1\tE0463\n"));

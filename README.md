@@ -20,7 +20,7 @@ registry server in front of it.
 
 `cargo vip` serves the sparse index on loopback, signs each index read with
 **your own** access key, and answers tarball fetches with a `307` to a presigned
-URL — so the crate bytes travel straight from the bucket and never pass through
+URL, so the crate bytes travel straight from the bucket and never pass through
 this process.
 
 ```
@@ -112,9 +112,9 @@ package with rustc against an empty sysroot, taking `core`, `alloc` and `compile
 `<DIR>/core`, `<DIR>/alloc` and `<DIR>/compiler_builtins` and from nowhere else:
 
 ```sh
-cargo vip build --language-roots ../ekostd/bootstrap --manifest-path ekod/Cargo.toml --bins --release
-cargo vip check --language-roots ../ekostd/bootstrap --manifest-path ekod/Cargo.toml \
-  --keep-going --bin ekod --summary survey.txt
+cargo vip build --language-roots ../bootstrap --manifest-path my-crate/Cargo.toml --bins --release
+cargo vip check --language-roots ../bootstrap --manifest-path my-crate/Cargo.toml \
+  --keep-going --bin my-bin --summary survey.txt
 ```
 
 It refuses `RUSTFLAGS`, a rustc wrapper and `RUSTC_BOOTSTRAP=1` in the environment or in a cargo

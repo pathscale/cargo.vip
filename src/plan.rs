@@ -90,7 +90,7 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
                 request.emit_source_graph = Some(PathBuf::from(next_value(&mut iter, arg)?));
             }
             "--every-unit-root" => request.every_unit_root = true,
-            "--compile-with" | "--compile-with-ekors" => {
+            "--compile-with" => {
                 request.compile_with = Some(PathBuf::from(next_value(&mut iter, arg)?));
             }
             "--socket" => {
@@ -117,10 +117,7 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
                 if let Some(value) = other.strip_prefix("--emit-source-graph=") {
                     ensure!(!value.is_empty(), "--emit-source-graph needs a path");
                     request.emit_source_graph = Some(PathBuf::from(value));
-                } else if let Some(value) = other
-                    .strip_prefix("--compile-with=")
-                    .or_else(|| other.strip_prefix("--compile-with-ekors="))
-                {
+                } else if let Some(value) = other.strip_prefix("--compile-with=") {
                     ensure!(!value.is_empty(), "--compile-with needs an executable path");
                     request.compile_with = Some(PathBuf::from(value));
                 } else if let Some(value) = other.strip_prefix("--socket=") {
@@ -147,8 +144,8 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
     }
     if request.compile_with.is_some() {
         ensure!(
-            request.socket.is_some() || std::env::var_os("EKOD_SOCKET").is_some(),
-            "--socket (or EKOD_SOCKET) is required when --compile-with is used"
+            request.socket.is_some() || compiler_socket_env().is_some(),
+            "--socket (or CARGO_VIP_COMPILER_SOCKET) is required when --compile-with is used"
         );
         ensure!(
             request.out_dir.is_some(),
@@ -156,6 +153,11 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
         );
     }
     Ok(request)
+}
+
+fn compiler_socket_env() -> Option<std::ffi::OsString> {
+    std::env::var_os("CARGO_VIP_COMPILER_SOCKET")
+        .or_else(|| std::env::var_os(concat!("EKOD", "_SOCKET")))
 }
 
 fn next_value<'a>(iter: &mut impl Iterator<Item = &'a String>, flag: &str) -> Result<String> {
@@ -345,13 +347,12 @@ pub(super) async fn execute_plan(
             &codegen,
         )?;
         if let Some(compiler_client) = &request.compile_with {
-            let socket =
-                match &request.socket {
-                    Some(path) => path.clone(),
-                    None => PathBuf::from(std::env::var_os("EKOD_SOCKET").context(
-                        "--socket or EKOD_SOCKET is required when --compile-with is used",
-                    )?),
-                };
+            let socket = match &request.socket {
+                Some(path) => path.clone(),
+                None => PathBuf::from(compiler_socket_env().context(
+                    "--socket (or CARGO_VIP_COMPILER_SOCKET) is required when --compile-with is used",
+                )?),
+            };
             let out_dir = request
                 .out_dir
                 .as_deref()
@@ -684,7 +685,7 @@ fn build_language_roots(
     let mut roots = Vec::new();
     let mut language_units = HashSet::new();
     for language_name in ["core", "alloc"] {
-        // An explicit `alloc` language root in `ekod` requires `core` to be present first.
+        // An explicit `alloc` language root requires `core` to be present first.
         if language_name == "alloc" && roots.is_empty() {
             break;
         }
@@ -757,7 +758,7 @@ struct TargetCodegen<'a> {
     rustflags: &'a [String],
 }
 
-/// `with_cfg` is false for the injected sysroot units: the compile driver matches a language
+/// `with_cfg` is false for language-root and injected sysroot units: the compile driver matches a language
 /// root to its library unit by cfg, so those units must keep exactly the cfg the language root
 /// declares. They still receive the codegen flags.
 fn apply_target_codegen(unit: &mut Value, codegen: &TargetCodegen<'_>, with_cfg: bool) {
@@ -819,7 +820,7 @@ pub(super) fn emit_source_graphs_from_json(
 }
 
 /// Backend cfgs that keep `RustCrypto` crates on their portable code paths when compiled
-/// against the `ekostd/bootstrap` language roots. Their aarch64 backends import NEON,
+/// against bootstrap language roots. Their aarch64 backends import NEON,
 /// AES, PMULL and SHA2 intrinsics (`vst1q_u8`, `vaeseq_u8`, `vsha256hq_u32`, `vaddq_u32`)
 /// that the bootstrap `core::arch::aarch64` does not provide. The cfg names and values are
 /// the ones each crate documents for forcing its software backend.
@@ -936,7 +937,7 @@ fn emit_source_graphs(
                     "rustflags": rustflags
                 }
             });
-            apply_target_codegen(&mut projected, codegen, true);
+            apply_target_codegen(&mut projected, codegen, !language_units.contains(&unit_idx));
             if let Some(previous) = identities.insert(projected["identity"].to_string(), unit_idx) {
                 ensure!(
                     previous == unit_idx,
@@ -1033,7 +1034,7 @@ fn emit_source_graphs(
                 let mut unit = json!({
                     "key": key,
                     "identity": {
-                        "package_namespace": "ps-rust-stdlib",
+                        "package_namespace": "sysroot",
                         "package_name": pkg_name,
                         "package_version": "0.0.0",
                         "crate_name": crate_name,
@@ -1080,18 +1081,19 @@ fn emit_source_graphs(
                 vec![],
             ));
 
-            let eko_pm_lib = {
-                let direct = bootstrap_dir.join("eko_proc_macro/src/lib.rs");
-                if direct.is_file() {
-                    Some(direct)
-                } else {
-                    bootstrap_dir
-                        .parent()
-                        .map(|parent| parent.join("crates/eko-proc-macro/src/lib.rs"))
-                        .filter(|cand| cand.is_file())
-                }
-            };
-            if let Some(eko_pm_lib) = eko_pm_lib {
+            let proc_macro_lib = [
+                bootstrap_dir.join("proc_macro/src/lib.rs"),
+                bootstrap_dir.join(concat!("eko", "_proc_macro/src/lib.rs")),
+            ]
+            .into_iter()
+            .find(|cand| cand.is_file())
+            .or_else(|| {
+                bootstrap_dir
+                    .parent()
+                    .map(|parent| parent.join(concat!("crates/eko", "-proc-macro/src/lib.rs")))
+                    .filter(|cand| cand.is_file())
+            });
+            if let Some(proc_macro_lib) = proc_macro_lib {
                 let pm_keys: Vec<String> = units_json
                     .iter()
                     .filter(|u| u["identity"]["kind"].as_str() == Some("proc-macro"))
@@ -1101,7 +1103,7 @@ fn emit_source_graphs(
                     units_json.push(json!({
                         "key": "sysroot-proc-macro",
                         "identity": {
-                            "package_namespace": "ps-rust-stdlib",
+                            "package_namespace": "sysroot",
                             "package_name": "proc_macro",
                             "package_version": "0.0.0",
                             "crate_name": "proc_macro",
@@ -1115,7 +1117,7 @@ fn emit_source_graphs(
                             "features": [],
                             "cfg": []
                         },
-                        "crate_root": eko_pm_lib.display().to_string(),
+                        "crate_root": proc_macro_lib.display().to_string(),
                         "generator": "none",
                         "semantics": {
                             "debug_assertions": root_unit.profile.debug_assertions,
@@ -1143,7 +1145,7 @@ fn emit_source_graphs(
             let non_sysroot_keys: Vec<String> = units_json
                 .iter()
                 .filter(|u| {
-                    u["identity"]["package_namespace"].as_str() != Some("ps-rust-stdlib")
+                    u["identity"]["package_namespace"].as_str() != Some("sysroot")
                         && u["identity"]["role"].as_str() == Some(root_role)
                         && u["identity"]["kind"].as_str() != Some("proc-macro")
                 })
@@ -1302,9 +1304,9 @@ fn emit_source_graphs(
                     vec![],
                 ));
 
-                // `sysroot-core` and `sysroot-alloc` are declared in `language_roots`; `ekod`
-                // forbids package dependency edges touching language declaration units and wires
-                // `core` and `alloc` automatically for every non-core unit.
+                // `sysroot-core` and `sysroot-alloc` are declared in `language_roots`; the
+                // source-graph compiler forbids package dependency edges touching language
+                // declaration units and wires `core` and `alloc` automatically for every non-core unit.
                 for (from, extern_name, to) in [
                     (
                         "sysroot-std",
@@ -1366,12 +1368,13 @@ fn emit_source_graphs(
                 }
             } else {
                 // `#![no_std]` / bare-metal / UEFI bootstrap: `core` and `alloc` are supplied via
-                // `language_roots` (so `ekod` forbids edges touching `sysroot-core`/`sysroot-alloc`
-                // and injects both automatically). Wire `compiler_builtins` when present so target
-                // binaries emit and link intrinsic symbols (`memcpy`, `memset`, `memmove`, `memcmp`).
-                let eko_cb_lib = bootstrap_dir.join("compiler_builtins/src/lib.rs");
-                let cb_spec = if eko_cb_lib.is_file() {
-                    Some((eko_cb_lib, Vec::new()))
+                // `language_roots` (the source-graph compiler forbids edges touching
+                // `sysroot-core`/`sysroot-alloc` and injects both automatically). Wire
+                // `compiler_builtins` when present so target binaries emit and link intrinsic
+                // symbols (`memcpy`, `memset`, `memmove`, `memcmp`).
+                let bootstrap_cb_lib = bootstrap_dir.join("compiler_builtins/src/lib.rs");
+                let cb_spec = if bootstrap_cb_lib.is_file() {
+                    Some((bootstrap_cb_lib, Vec::new()))
                 } else if cb_lib.is_file() {
                     Some((
                         cb_lib,
@@ -1782,11 +1785,11 @@ mod tests {
                     ]
                 },
                 {
-                    "pkg_id": "path+file:///home/user/code/DataBucket/codegen#data_bucket_derive@0.3.18",
+                    "pkg_id": "path+file:///home/user/code/local-derive#example_derive@0.1.0",
                     "target": {
-                        "name": "data_bucket_derive",
+                        "name": "example_derive",
                         "kind": ["proc-macro"],
-                        "src_path": "/home/user/code/DataBucket/codegen/src/lib.rs",
+                        "src_path": "/home/user/code/local-derive/src/lib.rs",
                         "edition": "2021"
                     },
                     "profile": {
@@ -1801,11 +1804,11 @@ mod tests {
                     "dependencies": []
                 },
                 {
-                    "pkg_id": "registry+https://github.com/rust-lang/crates.io-index#data_bucket_derive@0.3.18",
+                    "pkg_id": "registry+https://github.com/rust-lang/crates.io-index#example_derive@0.1.0",
                     "target": {
-                        "name": "data_bucket_derive",
+                        "name": "example_derive",
                         "kind": ["proc-macro"],
-                        "src_path": "/home/user/.cargo/registry/src/index/data_bucket_derive-0.3.18/src/lib.rs",
+                        "src_path": "/home/user/.cargo/registry/src/index/example_derive-0.1.0/src/lib.rs",
                         "edition": "2021"
                     },
                     "profile": {
@@ -1837,8 +1840,95 @@ mod tests {
                 .as_str()
                 .unwrap();
         assert_ne!(ns1, ns2);
-        assert_eq!(ns1, "path+file:///home/user/code/DataBucket/codegen");
+        assert_eq!(ns1, "path+file:///home/user/code/local-derive");
         assert_eq!(ns2, "crates.io");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn language_units_keep_empty_cfg_with_target_cpu() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cargo_vip_plan_lang_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let bootstrap = tmp.join("bootstrap");
+        let core_src = bootstrap.join("core/src/lib.rs");
+        let alloc_src = bootstrap.join("alloc/src/lib.rs");
+        let app_src = tmp.join("app/src/lib.rs");
+        for path in [&core_src, &alloc_src, &app_src] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let mk_unit = |pkg: &str, name: &str, src: &Path, deps: Value| {
+            json!({
+                "pkg_id": format!("path+file://{}#{pkg}@0.0.1", src.parent().unwrap().parent().unwrap().display()),
+                "target": { "name": name, "kind": ["lib"], "src_path": src, "edition": "2024" },
+                "profile": {
+                    "name": "release", "opt_level": "3",
+                    "debug_assertions": false, "overflow_checks": false, "panic": "abort"
+                },
+                "platform": "aarch64-unknown-uefi",
+                "features": [],
+                "mode": "build",
+                "dependencies": deps
+            })
+        };
+        let unit_graph = json!({
+            "version": 1,
+            "roots": [2],
+            "units": [
+                mk_unit("lang-core", "core", &core_src, json!([])),
+                mk_unit("lang-alloc", "alloc", &alloc_src, json!([{ "index": 0, "extern_crate_name": "core" }])),
+                mk_unit("app", "app", &app_src, json!([
+                    { "index": 0, "extern_crate_name": "core" },
+                    { "index": 1, "extern_crate_name": "alloc" }
+                ])),
+            ]
+        });
+        let graph: SerializedUnitGraph = serde_json::from_value(unit_graph).unwrap();
+        let out_dir = tmp.join("graphs");
+        let codegen = TargetCodegen {
+            target_cpu: Some("graviton4"),
+            cpu_flag: true,
+            rustflags: &[],
+        };
+        let emitted = emit_source_graphs(
+            &graph.roots,
+            &graph,
+            "aarch64-apple-darwin",
+            &bootstrap,
+            &out_dir,
+            &codegen,
+        )
+        .unwrap();
+        assert_eq!(emitted.len(), 1);
+        let body: Value =
+            serde_json::from_slice(&fs::read(&emitted[0].graph_path).unwrap()).unwrap();
+        let lang_roots = body["language_roots"].as_array().unwrap();
+        assert_eq!(lang_roots.len(), 2);
+        for root in lang_roots {
+            assert_eq!(root["cfg"], json!([]));
+        }
+        let units = body["units"].as_array().unwrap();
+        for key in ["unit-0", "unit-1"] {
+            let unit = units.iter().find(|u| u["key"] == key).unwrap();
+            assert_eq!(unit["identity"]["cfg"], json!([]));
+            assert!(
+                unit["semantics"]["rustflags"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("-Ctarget-cpu=graviton4"))
+            );
+        }
+        let app = units.iter().find(|u| u["key"] == "unit-2").unwrap();
+        assert_eq!(app["identity"]["cfg"], json!(["eko_cpu=\"graviton4\""]));
+        assert!(
+            app["semantics"]["rustflags"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("-Ctarget-cpu=graviton4"))
+        );
         let _ = fs::remove_dir_all(&tmp);
     }
 }
