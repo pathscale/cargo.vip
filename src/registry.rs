@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 /// Where credentials come from.
 ///
 /// Tigris has no STS: access keys are long-lived, so fetching per run buys no
-/// expiry. What it buys is that the long-lived key is never written to disk —
+/// expiry. What it buys is that the long-lived key is never written to disk;
 /// the only thing persisted is the broker token, which the registry can revoke.
 pub(super) enum Source {
     /// Explicit key. Skips the broker.

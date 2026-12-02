@@ -1,4 +1,4 @@
-//! cargo.vip — use a private S3-compatible bucket as a Cargo registry.
+//! cargo.vip: use a private S3-compatible bucket as a Cargo registry.
 //!
 //! Cargo authenticates with `Authorization: <token>`. Every S3-compatible store
 //! wants an AWS `SigV4` signature and accepts nothing else. So a private bucket is
@@ -8,7 +8,7 @@
 //! This does neither. It serves the sparse index on loopback, signs each read
 //! with the caller's own key, and answers tarball fetches with a presigned
 //! redirect so the bytes travel straight from the bucket. Nothing is deployed,
-//! and access is exactly what the caller's key is scoped to — revoking a key
+//! and access is exactly what the caller's key is scoped to; revoking a key
 //! revokes a person.
 //!
 //! ```text

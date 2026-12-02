@@ -1,4 +1,4 @@
-# Working agreement — cargo.vip
+# Working agreement: cargo.vip
 
 Client tool. It makes a **private** S3-compatible bucket usable as a Cargo registry by
 serving the sparse index on loopback, signing reads with the caller's own key, and
@@ -48,8 +48,8 @@ cargo fmt && cargo clippy --all-targets    # run after every change
 - **An index entry with no `registry` field means "this same registry".** A crates.io
   dependency must carry
   `"registry": "https://github.com/rust-lang/crates.io-index"` explicitly. This tool only
-  reads, but the failure surfaces here — as `no matching package named X found, location
-  searched: <this> index` — so the bug is in whatever published the crate.
+  reads, but the failure surfaces here (as `no matching package named X found, location
+  searched: <this> index`), so the bug is in whatever published the crate.
 - **`cargo vip build` arrives as `cargo-vip vip build`.** Cargo inserts the subcommand
   name; `main` drops argv[1] when it is `vip`. Removing that breaks argument parsing in a
   way that looks like a clap bug.
