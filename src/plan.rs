@@ -220,6 +220,103 @@ fn has_explicit_target_arg(args: &[String]) -> bool {
         .any(|arg| arg == "--target" || arg.starts_with("--target="))
 }
 
+/// Query Cargo's merged configuration without leaking the unit-graph-only bootstrap
+/// override into the environment that native build scripts will observe.
+async fn build_script_bootstrap(
+    cargo_bin: &str,
+    manifest_dir: &Path,
+    config: &[String],
+    envs: &[(String, String)],
+    cargo_build_args: &[String],
+) -> Result<Option<String>> {
+    let mut config_args = config.to_vec();
+    let mut args = cargo_build_args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" { break; }
+        if arg == "--config" || arg == "-Z" {
+            config_args.push(arg.clone());
+            config_args.push(args.next().context("missing Cargo configuration argument")?.clone());
+        } else if arg.starts_with("--config=") || arg.starts_with("-Z") {
+            config_args.push(arg.clone());
+        }
+    }
+    let query = || {
+        let mut command = tokio::process::Command::new(cargo_bin);
+        command.current_dir(manifest_dir)
+            .envs(envs.iter().cloned())
+            .env("RUSTC_BOOTSTRAP", "1")
+            .args(&config_args)
+            .args(["--offline", "-Z", "unstable-options", "config", "get"]);
+        command
+    };
+    let output = query()
+        .arg("--format=json-value")
+        .output()
+        .await
+        .context("reading merged Cargo configuration for build scripts")?;
+    ensure!(output.status.success(), "Cargo config get failed: {}", output.status);
+    let merged: Value = serde_json::from_slice(&output.stdout)
+        .context("parsing merged Cargo configuration")?;
+    let configured = merged.get("env").and_then(|env| env.get("RUSTC_BOOTSTRAP"));
+    let caller = match envs.iter().rev().find(|(key, _)| key == "RUSTC_BOOTSTRAP") {
+        Some((_, value)) => Some(std::ffi::OsString::from(value.as_str())),
+        None => std::env::var_os("RUSTC_BOOTSTRAP"),
+    };
+    let caller_utf8 = || caller.clone()
+        .map(|value| value.into_string().map_err(|_| anyhow::anyhow!("RUSTC_BOOTSTRAP is not UTF-8")))
+        .transpose();
+    let Some(configured) = configured else { return caller_utf8(); };
+    let (value, force, relative) = match configured {
+        Value::String(value) => (value.as_str(), false, false),
+        Value::Object(table) => (
+            table.get("value").and_then(Value::as_str).context("env.RUSTC_BOOTSTRAP.value must be a string")?,
+            table.get("force").and_then(Value::as_bool).unwrap_or(false),
+            table.get("relative").and_then(Value::as_bool).unwrap_or(false),
+        ),
+        _ => bail!("env.RUSTC_BOOTSTRAP must be a string or table"),
+    };
+    if !force && caller.is_some() { return caller_utf8(); }
+    if !relative || Path::new(value).is_absolute() { return Ok(Some(value.to_owned())); }
+
+    // Cargo resolves relative env values against the origin of the value leaf,
+    // not the origin of the merged table or the build script's directory.
+    let output = query()
+        .args(["env.RUSTC_BOOTSTRAP.value", "--show-origin"])
+        .output().await.context("reading Cargo bootstrap value origin")?;
+    ensure!(output.status.success(), "Cargo bootstrap origin query failed: {}", output.status);
+    let origin_text = std::str::from_utf8(&output.stdout).context("Cargo bootstrap origin is not UTF-8")?;
+    let assignment = origin_text.strip_prefix("env.RUSTC_BOOTSTRAP.value = ")
+        .context("unexpected Cargo bootstrap origin output")?;
+    // Find the comment delimiter outside the TOML string rather than splitting
+    // on a delimiter that may itself occur in the string or origin path.
+    let mut quote = None;
+    let mut escaped = false;
+    let mut origin = None;
+    for (idx, ch) in assignment.char_indices() {
+        if escaped { escaped = false; continue; }
+        if let Some(q) = quote {
+            if ch == '\\' && q == '"' { escaped = true; }
+            else if ch == q { quote = None; }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch == '#' {
+            origin = assignment[idx + 1..].strip_prefix(' ');
+            break;
+        }
+    }
+    let origin = origin.context("missing Cargo bootstrap value origin")?
+        .trim_end_matches(['\r', '\n']);
+    let root = if origin == "--config cli option" || origin == "default" || origin.starts_with("environment variable ") {
+        fs::canonicalize(manifest_dir).context("resolving Cargo working directory")?
+    } else {
+        Path::new(origin).parent().and_then(Path::parent)
+            .context("invalid Cargo bootstrap config origin")?.to_path_buf()
+    };
+    let resolved = root.join(value);
+    Ok(Some(resolved.into_os_string().into_string()
+        .map_err(|_| anyhow::anyhow!("resolved RUSTC_BOOTSTRAP is not UTF-8"))?))
+}
+
 pub(super) async fn run_cargo_unit_graph(
     cargo_bin: &str,
     manifest_dir: &Path,
@@ -333,7 +430,9 @@ pub(super) async fn execute_plan(
         } else {
             graph.roots.clone()
         };
+        let bootstrap = build_script_bootstrap(&cargo_bin, &manifest_dir, config, &envs, &request.cargo_build_args).await?;
         let codegen = TargetCodegen {
+            build_script_bootstrap: Some(bootstrap.as_deref()),
             target_cpu: request.target_cpu.as_deref(),
             cpu_flag: !request.no_target_cpu_flag,
             rustflags: &request.rustflags,
@@ -753,6 +852,7 @@ struct EmittedGraph {
 /// Per-plan codegen additions applied to `role == "target"` units only.
 #[derive(Default)]
 struct TargetCodegen<'a> {
+    build_script_bootstrap: Option<Option<&'a str>>,
     target_cpu: Option<&'a str>,
     cpu_flag: bool,
     rustflags: &'a [String],
@@ -1467,13 +1567,19 @@ fn emit_source_graphs(
             }
         }
 
-        let source_graph = json!({
+        let mut source_graph = json!({
             "schema": "eko.source-graph/1",
             "root": root_key,
             "units": units_json,
             "edges": edges_json,
             "language_roots": language_roots,
         });
+        if let Some(bootstrap) = codegen.build_script_bootstrap {
+            source_graph["build_script_bootstrap"] = match bootstrap {
+                Some(value) => json!([value]),
+                None => json!([]),
+            };
+        }
         let safe_name = root_key.replace(['/', ':', '@'], "_");
         let graph_path = out_dir.join(format!("{safe_name}.source-graph.json"));
         let body = serde_json::to_string_pretty(&source_graph)? + "\n";
@@ -1907,6 +2013,7 @@ mod tests {
         ]
         .map(str::to_owned);
         let codegen = TargetCodegen {
+            build_script_bootstrap: None,
             target_cpu: Some("graviton3"),
             cpu_flag: true,
             rustflags: &rustflags,
@@ -1936,6 +2043,7 @@ mod tests {
             "semantics": { "rustflags": ["-C", "-L", "native=/some/lib", "-C"] }
         });
         let codegen = TargetCodegen {
+            build_script_bootstrap: None,
             target_cpu: Some("graviton3"),
             cpu_flag: true,
             rustflags: &["-Copt-level=3".to_owned()],
@@ -1993,6 +2101,7 @@ mod tests {
         let graph: SerializedUnitGraph = serde_json::from_value(unit_graph).unwrap();
         let out_dir = tmp.join("graphs");
         let codegen = TargetCodegen {
+            build_script_bootstrap: None,
             target_cpu: Some("graviton4"),
             cpu_flag: true,
             rustflags: &["-C".to_owned(), "link-arg=--image-base=0x400000".to_owned()],
