@@ -1593,7 +1593,7 @@ fn emit_source_graphs(
             graph_path,
             target_name: root_unit.target.name.clone(),
             target_triple: root_triple,
-            expects_linked_image: target_kind_str(&root_unit.target) == "bin",
+            expects_linked_image: target_kind_str(&root_unit.target) == "binary",
         });
     }
     Ok(emitted)
