@@ -1742,6 +1742,8 @@ async fn compile_emitted_graphs(
                 let bin_dest = out_dir.join(&item.target_name);
                 install_linked_image(&image_path, &bin_dest, root_key)?;
             }
+        } else if item.target_triple.ends_with("-uefi") {
+            failures.push(format!("{root_key} (missing linked UEFI image)"));
         }
     }
 
