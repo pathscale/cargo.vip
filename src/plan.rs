@@ -847,6 +847,7 @@ struct EmittedGraph {
     graph_path: PathBuf,
     target_name: String,
     target_triple: String,
+    expects_linked_image: bool,
 }
 
 /// Per-plan codegen additions applied to `role == "target"` units only.
@@ -1592,6 +1593,7 @@ fn emit_source_graphs(
             graph_path,
             target_name: root_unit.target.name.clone(),
             target_triple: root_triple,
+            expects_linked_image: target_kind_str(&root_unit.target) == "bin",
         });
     }
     Ok(emitted)
@@ -1848,7 +1850,7 @@ async fn compile_emitted_graphs(
                 let bin_dest = out_dir.join(&item.target_name);
                 install_linked_image(&image_path, &bin_dest, root_key)?;
             }
-        } else if item.target_triple.ends_with("-uefi") {
+        } else if item.expects_linked_image && item.target_triple.ends_with("-uefi") {
             failures.push(format!("{root_key} (missing linked UEFI image)"));
         }
     }
