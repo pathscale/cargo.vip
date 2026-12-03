@@ -1846,7 +1846,12 @@ async fn compile_emitted_graphs(
                 let efi_dest = out_dir.join(efi_name);
                 install_linked_image(&image_path, &efi_dest, root_key)?;
                 if roots_count == 1 {
-                    let boot_dest = out_dir.join("BOOTAA64.EFI");
+                    let boot_name = match item.target_triple.as_str() {
+                        "aarch64-unknown-uefi" => "BOOTAA64.EFI",
+                        "x86_64-unknown-uefi" => "BOOTX64.EFI",
+                        triple => anyhow::bail!("unknown UEFI boot filename for {triple}"),
+                    };
+                    let boot_dest = out_dir.join(boot_name);
                     if boot_dest != efi_dest {
                         install_linked_image(&image_path, &boot_dest, root_key)?;
                     }
