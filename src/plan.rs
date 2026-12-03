@@ -197,6 +197,11 @@ fn validate_opt_level(level: &str) -> Result<String> {
 /// generic. Unknown names pass through unchanged once they are shown to be well formed.
 fn canonical_target_cpu(name: &str) -> Result<String> {
     let canonical = match name {
+        "icelake" | "icelake_server" => "icelake-server",
+        "sapphire-rapids" | "spr" => "sapphirerapids",
+        "zen4" | "epyc" | "genoa" => "znver4",
+        "x86_64_v3" => "x86-64-v3",
+        "x86_64_v4" => "x86-64-v4",
         "neoverse-n1" => "graviton2",
         "neoverse-v1" => "graviton3",
         "neoverse-v2" => "graviton4",
