@@ -130,6 +130,56 @@ adds none. Stage 0 builds always run `--offline`. Logs, the units marked for reb
 survey summary go to `<target-dir>/stage0-logs/`. Exit codes: 0 built, 2 refused or failed; the
 survey exits 0 when cargo succeeded and 1 when it did not.
 
+#### Collect an N3 cold reference
+
+On the reserved Apple Silicon Mac, use an unchanged checkout, a populated offline Cargo cache,
+Bun, the project's rustup toolchain and a cargo-vip executable built from this revision.
+Start collection once the host is uncontended. Set `N3_PLANNER` to the Cargo executable with
+`eko-plan`, `N3_MANIFEST` to the workspace's absolute package manifest, `N3_LANGUAGE_ROOTS`
+to the absolute bootstrap directory and `N3_BIN` to the binary whose closure covers the cohort.
+Run from the project root.
+
+```sh
+run=$(mktemp -d)
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS RUSTC_WRAPPER
+unset RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
+unset RUSTC RUSTC_BOOTSTRAP CARGO_VIP_BUILD_DRIVER
+RUSTFLAGS=-Cpanic=abort CARGO_PROFILE_RELEASE_OPT_LEVEL=0 CARGO_INCREMENTAL=0 \
+  "$N3_PLANNER" eko-plan --offline --locked --release --manifest-path "$N3_MANIFEST" \
+  --target aarch64-apple-darwin --language-roots "$N3_LANGUAGE_ROOTS" \
+  --every-unit-root --emit-source-graph "$run/plan" >"$run/plan.log" 2>&1
+
+cargo vip build --language-roots "$N3_LANGUAGE_ROOTS" --n3-plan "$run/plan" \
+  --n3-match-bootstrap --manifest-path "$N3_MANIFEST" --bin "$N3_BIN" \
+  --target aarch64-apple-darwin --offline --locked --release --target-dir "$run/stage0"
+
+bun scripts/stage1-failfast.ts "$run/stage0/matched-plan" \
+  --n3-reference "$run/stage0/reference.json" --validate-only
+```
+
+The last command belongs to the comparison checkout. Use that same plan for both validation
+and comparison. The optional `--n3-match-bootstrap` writes new graphs that include the
+`compiler_builtins` extern supplied to each ordinary unit and the observed capability cfgs
+of the three language crates. The receipt hashes both sets of graphs. To measure an already
+matched plan byte for byte, omit the flag and pass `"$run/plan"` to the consumer. A missing
+bootstrap cost or a cfg mismatch fails collection.
+
+Each root gets a fresh Cargo output directory and one monotonic wall interval, from the
+language build through the selected library or final binary link. The builtins root uses
+the language invocation alone. The interval includes Cargo startup, wrapper work and the
+handoff of the three rlibs between invocations. Graph queries, capability discovery, cfg
+verification and input hashing run outside it. The collector sets one Cargo job, release
+O0, abort and incremental off. Cold refers to compiler outputs. The OS file cache and
+offline package cache can be warm.
+
+Keep the run directory. It contains Cargo's JSON messages and unit graphs, compiler arguments
+and working directories, dep-info, cfg observations, driver log and receipt. Source hashes
+cover the files named by compiler dep-info, including included data, plus the observed
+manifests, lockfile, Cargo configs, graph files and executables. Reproduction also requires
+preserving the linker SDK, dynamic toolchain libraries and host environment. A failed run retains its
+diagnostics. A retry requires a new target directory. Run the synthetic producer checks in
+this checkout with `bun test scripts/n3.test.mjs`.
+
 With one saved token, the wrapper can select it without a registry index in
 Cargo config. When you have tokens for multiple products, add an index entry to
 each repository so `cargo vip` knows which bucket that project uses.

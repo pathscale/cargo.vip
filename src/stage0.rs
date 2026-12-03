@@ -60,6 +60,7 @@ pub(super) struct Request {
     language_roots: PathBuf,
     keep_going: bool,
     summary: Option<PathBuf>,
+    n3_plan: Option<PathBuf>,
     /// The cargo arguments after the subcommand, with `--offline` ensured and
     /// `--manifest-path` and `--target-dir` made absolute.
     cargo_args: Vec<String>,
@@ -82,6 +83,8 @@ struct LanguageCrate {
 /// What the driver hands the wrapper through [`WRAPPER_ENV`].
 #[derive(Debug, Serialize, Deserialize)]
 struct WrapperSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observation_log: Option<PathBuf>,
     roots: PathBuf,
     language: Vec<LanguageCrate>,
     /// What this compiler accepts of what the language crates can declare.
@@ -202,13 +205,44 @@ fn wrapper(spec: &OsStr, rustc: Option<OsString>, rest: Vec<OsString>) -> i32 {
             command.env_remove("RUSTC_BOOTSTRAP");
         }
     }
-    match command.status() {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(error) => {
+    match (command.status(), spec.observation_log.as_deref()) {
+        (Ok(status), Some(log)) if status.success() && unit != Unit::Unchanged => {
+            match observe_compile(&command, manifest_dir.as_deref(), log) {
+                Ok(()) => 0,
+                Err(error) => refuse(&format!("recording successful compile: {error:#}")),
+            }
+        }
+        (Ok(status), _) => status.code().unwrap_or(1),
+        (Err(error), _) => {
             eprintln!("{PREFIX}: running {}: {error}", Path::new(&rustc).display());
             1
         }
     }
+}
+
+fn observe_compile(
+    command: &std::process::Command,
+    manifest_dir: Option<&Path>,
+    log: &Path,
+) -> Result<()> {
+    use std::io::Write;
+    let compiler = Path::new(command.get_program());
+    ensure!(
+        compiler.is_absolute(),
+        "N3 requires a pinned compiler executable"
+    );
+    let args = command
+        .get_args()
+        .map(|arg| arg.to_str().context("non-UTF-8 compiler argument"))
+        .collect::<Result<Vec<_>>>()?;
+    let event = serde_json::json!({
+        "compiler": compiler.canonicalize()?,
+        "args": args,
+        "manifest_dir": manifest_dir,
+        "cwd": std::env::current_dir()?,
+    });
+    writeln!(fs::OpenOptions::new().append(true).open(log)?, "{event}")?;
+    Ok(())
 }
 
 /// Every stage 0 rule for one rustc call. `Err` is the refusal reason; on `Ok(Unit::Ordinary)`
@@ -411,6 +445,7 @@ pub(super) fn parse_request(cargo_args: &[String]) -> Result<Option<Request>> {
     let cwd = std::env::current_dir().context("getting the current directory")?;
     let mut language_roots = None;
     let mut summary = None;
+    let mut n3_plan = None;
     let mut rest = Vec::new();
     let mut iter = cargo_args[1..].iter();
     while let Some(arg) = iter.next() {
@@ -421,6 +456,23 @@ pub(super) fn parse_request(cargo_args: &[String]) -> Result<Option<Request>> {
         }
         if let Some(roots) = plan::language_roots_arg(arg, &mut iter)? {
             language_roots = Some(roots);
+            continue;
+        }
+        if arg == "--n3-plan" || arg.starts_with("--n3-plan=") {
+            let path = match arg.strip_prefix("--n3-plan=") {
+                Some(value) => value,
+                None => iter.next().context("--n3-plan needs a directory")?,
+            };
+            ensure!(
+                !path.is_empty() && n3_plan.is_none(),
+                "expected one --n3-plan directory"
+            );
+            ensure!(mode == Mode::Build, "--n3-plan requires cargo vip build");
+            n3_plan = Some(
+                cwd.join(path)
+                    .canonicalize()
+                    .context("resolving --n3-plan")?,
+            );
             continue;
         }
         if arg == "--summary" {
@@ -473,6 +525,7 @@ pub(super) fn parse_request(cargo_args: &[String]) -> Result<Option<Request>> {
         language_roots,
         keep_going,
         summary,
+        n3_plan,
         cargo_args: rest,
     }))
 }
@@ -775,6 +828,25 @@ async fn drive(request: &Request, config: &[String], envs: &[(String, String)]) 
     let manifest_dir = plan::manifest_working_dir(&request.cargo_args)?;
     refuse_config_overrides(&manifest_dir)?;
     let mut language = language_crates(&request.language_roots)?;
+    if let Some(plan) = &request.n3_plan {
+        let job = serde_json::json!({
+            "plan": plan, "args": request.cargo_args, "language_roots": request.language_roots,
+            "language": language, "driver": std::env::current_exe()?,
+            "configs": cargo_config_files(&manifest_dir).into_iter().filter(|p| p.is_file()).collect::<Vec<_>>(),
+            "cargo_config": config,
+        });
+        let status = tokio::process::Command::new("bun")
+            .arg("--no-env-file")
+            .arg("--eval")
+            .arg(include_str!("n3.mjs"))
+            .current_dir(&manifest_dir)
+            .envs(envs.iter().cloned())
+            .env("CARGO_VIP_N3_JOB", serde_json::to_string(&job)?)
+            .status()
+            .await
+            .context("starting the N3 collector with Bun")?;
+        return Ok(status.code().unwrap_or(1));
+    }
     let host = host_triple().await?;
     let cargo = Cargo {
         bin: std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()),
@@ -835,6 +907,7 @@ async fn drive(request: &Request, config: &[String], envs: &[(String, String)]) 
     let lang_log = logs.join(format!("{label}-lang.log"));
     let features = language_features(&request.language_roots, &logs).await?;
     let unpinned = WrapperSpec {
+        observation_log: None,
         roots: request.language_roots.clone(),
         language: language.clone(),
         features: features.clone(),
@@ -859,6 +932,7 @@ async fn drive(request: &Request, config: &[String], envs: &[(String, String)]) 
     pin_language_rlibs(&messages, &mut language)?;
     mark_stale_units(&language, &logs, &label, &host)?;
     let spec = WrapperSpec {
+        observation_log: None,
         roots: request.language_roots.clone(),
         language,
         features,
@@ -1447,6 +1521,7 @@ mod tests {
     fn spec(pinned: bool) -> WrapperSpec {
         let roots = PathBuf::from("/roots");
         WrapperSpec {
+            observation_log: None,
             roots: roots.clone(),
             language: LANGUAGE_CRATES
                 .iter()
