@@ -1339,6 +1339,24 @@ fn emit_source_graphs(
             };
 
             if let Some((libc_lib, hashbrown_lib, cfg_if_lib, demangle_lib)) = std_registry_deps {
+                let cb_manifest_path =
+                    bootstrap_dir.join("compiler-builtins/compiler-builtins/Cargo.toml");
+                let cb_manifest_text = fs::read_to_string(&cb_manifest_path)
+                    .with_context(|| format!("read {}", cb_manifest_path.display()))?;
+                let cb_manifest: toml::Value = toml::from_str(&cb_manifest_text)
+                    .with_context(|| format!("parse {}", cb_manifest_path.display()))?;
+                let cb_core_facade = cb_manifest
+                    .get("dependencies")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|deps| {
+                        deps.iter().find_map(|(name, spec)| {
+                            let package = spec
+                                .get("package")
+                                .and_then(toml::Value::as_str)
+                                .unwrap_or(name.as_str());
+                            (package == "rustc-std-workspace-core").then(|| name.replace('-', "_"))
+                        })
+                    });
                 let libc_manifest = libc_lib.parent().and_then(Path::parent)
                     .context("libc source lacks a package directory")?.join("Cargo.toml");
                 let libc_manifest_text = fs::read_to_string(&libc_manifest)
@@ -1471,6 +1489,15 @@ fn emit_source_graphs(
                 // `sysroot-core` and `sysroot-alloc` are declared in `language_roots`; the
                 // source-graph compiler forbids package dependency edges touching language
                 // declaration units and wires `core` and `alloc` automatically for every non-core unit.
+                if let Some(extern_name) = cb_core_facade {
+                    edges_json.push(json!({
+                        "from": "sysroot-compiler-builtins",
+                        "extern_name": extern_name,
+                        "to": "sysroot-rustc-std-workspace-core",
+                        "kind": "rust",
+                        "role": root_role
+                    }));
+                }
                 for (from, extern_name, to) in [
                     (
                         "sysroot-std",
@@ -1484,11 +1511,6 @@ fn emit_source_graphs(
                     ("sysroot-std", "std_detect", "sysroot-std-detect"),
                     ("sysroot-std", "unwind", "sysroot-unwind"),
                     ("sysroot-std", "panic_abort", "sysroot-panic-abort"),
-                    (
-                        "sysroot-compiler-builtins",
-                        "core",
-                        "sysroot-rustc-std-workspace-core",
-                    ),
                     ("sysroot-libc", libc_core.as_str(), "sysroot-rustc-std-workspace-core"),
                     (
                         "sysroot-hashbrown",
