@@ -279,10 +279,12 @@ would impose one machine's port on everybody.
 ## Publishing
 
 ```
-cargo vip publish [--manifest-path PATH] [--dry-run]
+cargo vip publish [--manifest-path PATH] [--target TRIPLE] [--features FEATURES] [--dry-run]
 ```
 
-with a `Publish` token (from `cargo vip login` or `CARGO_VIP_TOKEN`). The
+Set `EKOD_SOCKET` to a running compiler socket and `CARGO_VIP_EKO_CARGO` to a Cargo executable that supports `eko-plan --unit-graph`. The publisher uses `ekors` from PATH or `EKORS_BIN`. Use `--language-roots DIR` to select the compiler language sources. Cargo packages the crate, then the publisher extracts those archive bytes in a fresh directory and checks each package root with ekod. A failed check stops the upload. A dry run performs the same verification.
+
+Authenticate with a `Publish` token (from `cargo vip login` or `CARGO_VIP_TOKEN`). The
 registry hands that token a read-write key on its app's bucket, and the crate
 goes in as two writes: the tarball under `If-None-Match: *`, so a published
 version is immutable, then the index entry read-modify-written under

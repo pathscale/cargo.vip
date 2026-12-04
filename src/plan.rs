@@ -11,6 +11,7 @@ use std::time::Instant;
 /// `$CARGO build -Z unstable-options --unit-graph`.
 #[derive(Debug, Default)]
 pub(super) struct PlanRequest {
+    pub(super) isolated: bool,
     pub(super) emit_source_graph: Option<PathBuf>,
     pub(super) every_unit_root: bool,
     pub(super) language_roots: Option<PathBuf>,
@@ -233,6 +234,7 @@ async fn build_script_bootstrap(
     config: &[String],
     envs: &[(String, String)],
     cargo_build_args: &[String],
+    isolated: bool,
 ) -> Result<Option<String>> {
     let mut config_args = config.to_vec();
     let mut args = cargo_build_args.iter();
@@ -246,7 +248,7 @@ async fn build_script_bootstrap(
         }
     }
     let query = || {
-        let mut command = tokio::process::Command::new(cargo_bin);
+        let mut command = if isolated { crate::publish_verify::isolated_command(cargo_bin) } else { tokio::process::Command::new(cargo_bin) };
         command.current_dir(manifest_dir)
             .envs(envs.iter().cloned())
             .env("RUSTC_BOOTSTRAP", "1")
@@ -265,7 +267,8 @@ async fn build_script_bootstrap(
     let configured = merged.get("env").and_then(|env| env.get("RUSTC_BOOTSTRAP"));
     let caller = match envs.iter().rev().find(|(key, _)| key == "RUSTC_BOOTSTRAP") {
         Some((_, value)) => Some(std::ffi::OsString::from(value.as_str())),
-        None => std::env::var_os("RUSTC_BOOTSTRAP"),
+        None if !isolated => std::env::var_os("RUSTC_BOOTSTRAP"),
+        None => None,
     };
     let caller_utf8 = || caller.clone()
         .map(|value| value.into_string().map_err(|_| anyhow::anyhow!("RUSTC_BOOTSTRAP is not UTF-8")))
@@ -411,7 +414,20 @@ pub(super) async fn execute_plan(
         .await?;
     }
 
-    print_plan_report(&graph, &host)?;
+    execute_configured_plan(&cargo_bin, &manifest_dir, request, config, &envs, graph, &host).await
+}
+
+pub(super) async fn execute_configured_plan(
+    cargo_bin: &str,
+    manifest_dir: &Path,
+    request: &PlanRequest,
+    config: &[String],
+    envs: &[(String, String)],
+    graph: SerializedUnitGraph,
+    host: &str,
+) -> Result<()> {
+    ensure!(graph.version == 1 && !graph.roots.is_empty(), "invalid configured Cargo unit graph");
+    print_plan_report(&graph, host)?;
 
     if request.emit_source_graph.is_some() || request.compile_with.is_some() {
         let graph_dir = match &request.emit_source_graph {
@@ -427,7 +443,7 @@ pub(super) async fn execute_plan(
         let language_roots = request
             .language_roots
             .clone()
-            .unwrap_or_else(|| infer_language_roots(&graph, &manifest_dir));
+            .unwrap_or_else(|| infer_language_roots(&graph, manifest_dir));
         let selected_roots: Vec<usize> = if request.every_unit_root {
             (0..graph.units.len())
                 .filter(|&index| graph.units[index].mode != "run-custom-build")
@@ -435,7 +451,7 @@ pub(super) async fn execute_plan(
         } else {
             graph.roots.clone()
         };
-        let bootstrap = build_script_bootstrap(&cargo_bin, &manifest_dir, config, &envs, &request.cargo_build_args).await?;
+        let bootstrap = build_script_bootstrap(cargo_bin, manifest_dir, config, envs, &request.cargo_build_args, request.isolated).await?;
         let codegen = TargetCodegen {
             build_script_bootstrap: Some(bootstrap.as_deref()),
             target_cpu: request.target_cpu.as_deref(),
@@ -445,7 +461,7 @@ pub(super) async fn execute_plan(
         let emitted = emit_source_graphs(
             &selected_roots,
             &graph,
-            &host,
+            host,
             &language_roots,
             &graph_dir,
             &codegen,
@@ -477,22 +493,13 @@ pub(super) async fn execute_plan(
     Ok(())
 }
 
-async fn discover_host_triple(cargo_bin: &str) -> Result<String> {
-    if let Ok(output) = tokio::process::Command::new("rustc")
-        .env("RUSTC_WRAPPER", "")
-        .arg("-vV")
-        .output()
-        .await
-    {
-        if output.status.success() {
-            if let Ok(text) = std::str::from_utf8(&output.stdout) {
-                if let Some(host) = text.lines().find_map(|line| line.strip_prefix("host: ")) {
-                    return Ok(host.trim().to_owned());
-                }
-            }
+pub(super) async fn discover_host_triple(cargo_bin: &str) -> Result<String> {
+    let output = crate::publish_verify::isolated_command(cargo_bin).arg("-Vv").output().await?;
+    if output.status.success() {
+        if let Some(host) = std::str::from_utf8(&output.stdout)?.lines().find_map(|line| line.strip_prefix("host: ")) {
+            return Ok(host.trim().to_owned());
         }
     }
-    let _ = cargo_bin;
     Ok(default_host_triple().to_owned())
 }
 
@@ -1813,7 +1820,7 @@ async fn compile_emitted_graphs(
             )
         })?;
         let started = Instant::now();
-        let mut command = tokio::process::Command::new(compiler_client);
+        let mut command = if request.isolated { crate::publish_verify::isolated_command(compiler_client) } else { tokio::process::Command::new(compiler_client) };
         command.arg("--socket").arg(socket).arg("compile");
         if let Some(level) = request.opt_level.as_deref() {
             command.arg(format!("-{level}"));
@@ -1884,8 +1891,8 @@ async fn compile_emitted_graphs(
                 let bin_dest = out_dir.join(&item.target_name);
                 install_linked_image(&image_path, &bin_dest, root_key)?;
             }
-        } else if item.expects_linked_image && item.target_triple.ends_with("-uefi") {
-            failures.push(format!("{root_key} (missing linked UEFI image)"));
+        } else if item.expects_linked_image && (request.isolated || item.target_triple.ends_with("-uefi")) {
+            failures.push(format!("{root_key} (missing linked executable image)"));
         }
     }
 

@@ -16,6 +16,7 @@
 //! could reach crates.io by a stray `cargo publish`, and private source must
 //! never leak, so it is refused until the manifest closes that door.
 
+use crate::publish_verify;
 use anyhow::{Context, Result, bail};
 use reqwest::Client;
 use rusty_s3::actions::{GetObject, PutObject};
@@ -55,12 +56,21 @@ pub struct Request {
     pub index_url: String,
     /// Loopback index URLs paired with the stable URLs for active registries.
     pub loopbacks: Vec<(String, String)>,
+    pub target: Option<String>,
+    pub features: Vec<String>,
+    pub all_features: bool,
+    pub no_default_features: bool,
+    pub language_roots: Option<PathBuf>,
 }
 
 /// # Errors
 /// If the crate may not be published here, cannot be packaged, or a write
 /// fails.
-pub async fn publish(target: &Target<'_>, req: &Request, config: &[String]) -> Result<()> {
+pub async fn publish(
+    target: &Target<'_>,
+    req: &Request,
+    config: &[String],
+) -> Result<()> {
     let metadata = cargo_metadata(&req.manifest_path, config).await?;
     let package = metadata.package_at(&req.manifest_path)?;
     package.publishes_to(&req.registry)?;
@@ -78,13 +88,15 @@ pub async fn publish(target: &Target<'_>, req: &Request, config: &[String]) -> R
         return Ok(());
     }
 
-    let status = tokio::process::Command::new(cargo())
+    let package_dir = tempfile::tempdir().context("creating private packaging directory")?;
+    let status = publish_verify::isolated_command(cargo())
         .args(config)
         // Quiet: a private crate carries no description, docs or homepage, so
         // cargo's metadata warning and its build chatter are noise here. Errors
         // still print.
-        .args(["package", "--quiet", "--manifest-path"])
+        .args(["package", "--quiet", "--no-verify", "--manifest-path"])
         .arg(&req.manifest_path)
+        .arg("--target-dir").arg(package_dir.path())
         .status()
         .await
         .context("running cargo package")?;
@@ -92,11 +104,13 @@ pub async fn publish(target: &Target<'_>, req: &Request, config: &[String]) -> R
         bail!("cargo package failed");
     }
 
-    let tarball_path = PathBuf::from(&metadata.target_directory)
+    let tarball_path = package_dir.path()
         .join("package")
         .join(format!("{}-{}.crate", package.name, package.version));
     let tarball = std::fs::read(&tarball_path)
         .with_context(|| format!("reading {}", tarball_path.display()))?;
+    let package_root = format!("{}-{}", package.name, package.version);
+    publish_verify::verify(req, &tarball, &package_root, config).await?;
     let cksum = hex::encode(Sha256::digest(&tarball));
     let entry = package.index_entry(&cksum, &req.index_url, &req.loopbacks)?;
 
@@ -270,7 +284,7 @@ fn same_index(a: &str, b: &str) -> bool {
 }
 
 async fn cargo_metadata(manifest_path: &Path, config: &[String]) -> Result<Metadata> {
-    let out = tokio::process::Command::new(cargo())
+    let out = publish_verify::isolated_command(cargo())
         .args(config)
         .args([
             "metadata",
@@ -295,7 +309,6 @@ async fn cargo_metadata(manifest_path: &Path, config: &[String]) -> Result<Metad
 #[derive(Deserialize)]
 struct Metadata {
     packages: Vec<Package>,
-    target_directory: String,
 }
 
 impl Metadata {

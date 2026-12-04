@@ -25,6 +25,7 @@ mod config;
 mod plan;
 mod proxy;
 mod publish;
+mod publish_verify;
 mod registry;
 mod stage0;
 #[cfg(test)]

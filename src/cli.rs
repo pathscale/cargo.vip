@@ -192,17 +192,26 @@ pub(super) fn publish_request(
 ) -> Result<publish::Request> {
     let mut manifest_path = PathBuf::from("Cargo.toml");
     let mut dry_run = false;
-    let mut rest = rest.iter();
+    let mut target = None;
+    let mut features = Vec::new();
+    let mut all_features = false;
+    let mut no_default_features = false;
+    let mut language_roots = None;
+    let mut rest = rest.iter().map(String::as_str);
     while let Some(arg) = rest.next() {
-        match arg.as_str() {
-            "--dry-run" => dry_run = true,
-            "--manifest-path" => {
-                manifest_path = rest.next().context("--manifest-path needs a path")?.into();
-            }
-            other => match other.strip_prefix("--manifest-path=") {
-                Some(path) => manifest_path = path.into(),
-                None => bail!("cargo vip publish takes --manifest-path and --dry-run, not {other}"),
-            },
+        let (name, inline) = arg.split_once('=').map_or((arg, None), |(n, v)| (n, Some(v)));
+        let mut value = || inline.or_else(|| rest.next()).filter(|v| !v.is_empty())
+            .with_context(|| format!("{name} needs a value"));
+        match name {
+            "--manifest-path" => manifest_path = value()?.into(),
+            "--target" => target = Some(value()?.to_owned()),
+            "--features" => features.push(value()?.to_owned()),
+            "--language-roots" => language_roots = Some(PathBuf::from(value()?).canonicalize()
+                .context("locating compiler language sources")?),
+            "--dry-run" if inline.is_none() => dry_run = true,
+            "--all-features" if inline.is_none() => all_features = true,
+            "--no-default-features" if inline.is_none() => no_default_features = true,
+            _ => bail!("unknown cargo vip publish option: {arg}"),
         }
     }
     Ok(publish::Request {
@@ -211,6 +220,11 @@ pub(super) fn publish_request(
         registry: registry.to_owned(),
         index_url: index_url.to_owned(),
         loopbacks,
+        target,
+        features,
+        all_features,
+        no_default_features,
+        language_roots,
     })
 }
 

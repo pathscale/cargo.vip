@@ -1,6 +1,7 @@
 [package]
 name = "cargo-vip"
-version = "0.2.7"
+version = "0.2.8"
+include = ["Cargo.toml", "README.md", "LICENSE-APACHE", "LICENSE-MIT", "src/**"]
 publish = ["crates-io"]
 edition = "2024"
 rust-version = "1.85"
@@ -21,6 +22,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 bytes = "1"
+flate2 = "1"
+tar = "0.4"
+tempfile = "3"
 clap = { version = "4.5", features = ["derive", "env"] }
 hex = "0.4"
 getrandom = "0.3"
