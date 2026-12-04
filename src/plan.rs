@@ -1332,6 +1332,18 @@ fn emit_source_graphs(
             };
 
             if let Some((libc_lib, hashbrown_lib, cfg_if_lib, demangle_lib)) = std_registry_deps {
+                let libc_manifest = libc_lib.parent().and_then(Path::parent)
+                    .context("libc source lacks a package directory")?.join("Cargo.toml");
+                let libc_manifest_text = fs::read_to_string(&libc_manifest)
+                    .with_context(|| format!("read {}", libc_manifest.display()))?;
+                let libc_manifest: toml::Value = toml::from_str(&libc_manifest_text)?;
+                let libc_core = libc_manifest.get("dependencies").and_then(toml::Value::as_table)
+                    .and_then(|deps| deps.iter().find(|(name, spec)| {
+                        spec.get("package").and_then(toml::Value::as_str)
+                            .unwrap_or(name.as_str()) == "rustc-std-workspace-core"
+                    }))
+                    .context("libc manifest lacks rustc-std-workspace-core dependency")?
+                    .0.replace('-', "_");
                 units_json.push(make_sysroot_unit(
                     "sysroot-std",
                     "std",
@@ -1470,7 +1482,7 @@ fn emit_source_graphs(
                         "core",
                         "sysroot-rustc-std-workspace-core",
                     ),
-                    ("sysroot-libc", "core", "sysroot-rustc-std-workspace-core"),
+                    ("sysroot-libc", libc_core.as_str(), "sysroot-rustc-std-workspace-core"),
                     (
                         "sysroot-hashbrown",
                         "core",
@@ -1497,6 +1509,18 @@ fn emit_source_graphs(
                     }));
                 }
 
+                let windows = root_triple.split('-').any(|part| part == "windows");
+                for (from, enabled) in [
+                    ("sysroot-std-detect", !windows),
+                    ("sysroot-unwind", !(windows && root_triple.ends_with("msvc"))),
+                ] {
+                    if enabled {
+                        edges_json.push(json!({
+                            "from": from, "extern_name": "libc", "to": "sysroot-libc",
+                            "kind": "rust", "role": root_role,
+                        }));
+                    }
+                }
                 for u_key in non_sysroot_keys {
                     if !edges_json.iter().any(|e| {
                         e["from"].as_str() == Some(u_key.as_str())
