@@ -369,12 +369,191 @@ pub(super) async fn run_cargo_unit_graph(
     Ok(graph)
 }
 
+/// Native eko-plan selects packages. Apply Cargo's binary selectors to its roots.
+#[derive(Default)]
+struct BinarySelection<'a> {
+    all: bool,
+    names: BTreeSet<&'a str>,
+}
+
+impl<'a> BinarySelection<'a> {
+    fn parse(args: &'a [String]) -> Result<(Self, Vec<&'a str>)> {
+        let mut selection = Self::default();
+        let mut forwarded = Vec::new();
+        let mut args = args.iter().map(String::as_str);
+        while let Some(arg) = args.next() {
+            match arg {
+                "--" => {
+                    forwarded.push(arg);
+                    forwarded.extend(args);
+                    break;
+                }
+                "--bins" => selection.all = true,
+                "--bin" => {
+                    let name = args.next().context("missing argument to --bin")?;
+                    ensure!(
+                        !name.is_empty() && !name.starts_with('-'),
+                        "--bin needs a name"
+                    );
+                    selection.names.insert(name);
+                }
+                _ if arg.starts_with("--bin=") => {
+                    let name = &arg["--bin=".len()..];
+                    ensure!(!name.is_empty(), "--bin needs a name");
+                    selection.names.insert(name);
+                }
+                "--config" | "-Z" | "--manifest-path" | "--target" | "--target-dir"
+                | "--profile" | "-p" | "--package" | "-F" | "--features" | "-j" | "--jobs"
+                | "--color" => {
+                    forwarded.push(arg);
+                    forwarded.push(
+                        args.next()
+                            .with_context(|| format!("missing argument to {arg}"))?,
+                    );
+                }
+                _ => forwarded.push(arg),
+            }
+        }
+        Ok((selection, forwarded))
+    }
+
+    fn apply(&self, graph: &mut SerializedUnitGraph) -> Result<()> {
+        if !self.all && self.names.is_empty() {
+            return Ok(());
+        }
+        let mut matched = BTreeSet::new();
+        graph.roots.retain(|&index| {
+            let target = &graph.units[index].target;
+            if !target.kind.iter().any(|kind| kind == "bin") {
+                return false;
+            }
+            let named = self.names.contains(target.name.as_str());
+            if named {
+                matched.insert(target.name.as_str());
+            }
+            self.all || named
+        });
+        if let Some(name) = self.names.difference(&matched).next() {
+            bail!("EKO planner found no root for binary {name:?}");
+        }
+        ensure!(!graph.roots.is_empty(), "EKO planner found no binary roots");
+
+        // Keep dependencies of the selected binaries, including their own libraries.
+        // This also limits --every-unit-root to units in the selected graph.
+        let reachable: HashSet<_> = graph
+            .roots
+            .iter()
+            .flat_map(|&root| topo_closure(root, graph))
+            .collect();
+        let mut new_indices = vec![0; graph.units.len()];
+        let mut index = 0;
+        let mut retained = 0;
+        graph.units.retain(|_| {
+            let keep = reachable.contains(&index);
+            if keep {
+                new_indices[index] = retained;
+                retained += 1;
+            }
+            index += 1;
+            keep
+        });
+        for index in &mut graph.roots {
+            *index = new_indices[*index];
+        }
+        for unit in &mut graph.units {
+            for dep in &mut unit.dependencies {
+                dep.index = new_indices[dep.index];
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn run_eko_unit_graph(
+    planner: &str,
+    working_dir: &Path,
+    config: &[String],
+    envs: &[(String, String)],
+    cargo_build_args: &[String],
+    isolated: bool,
+) -> Result<SerializedUnitGraph> {
+    let (selection, forwarded) = BinarySelection::parse(cargo_build_args)?;
+    let mut command = if isolated {
+        crate::publish_verify::isolated_command(planner)
+    } else {
+        let mut command = tokio::process::Command::new(planner);
+        command.stderr(std::process::Stdio::inherit());
+        command
+    };
+    let output = command
+        .current_dir(working_dir)
+        .envs(envs.iter().cloned())
+        .args(config)
+        .args(["eko-plan", "--unit-graph"])
+        .args(forwarded)
+        .output()
+        .await
+        .context("starting the Cargo EKO unit planner")?;
+    ensure!(
+        output.status.success(),
+        "Cargo EKO unit planning failed ({})",
+        output.status
+    );
+    let mut graph: SerializedUnitGraph = serde_json::from_slice(&output.stdout)
+        .context("reading the configured package unit graph")?;
+    ensure!(
+        graph.version == 1
+            && graph.roots.iter().all(|&index| index < graph.units.len())
+            && graph.units.iter().all(|unit| unit
+                .dependencies
+                .iter()
+                .all(|dep| dep.index < graph.units.len())),
+        "invalid configured Cargo unit graph"
+    );
+    selection.apply(&mut graph)?;
+    Ok(graph)
+}
+
 pub(super) async fn execute_plan(
     _args: &Args,
     request: &PlanRequest,
     config: &[String],
     envs: Vec<(String, String)>,
 ) -> Result<()> {
+    if let Some(planner) = std::env::var_os("CARGO_VIP_EKO_CARGO") {
+        let manifest_dir = manifest_working_dir(&request.cargo_build_args)?;
+        let cwd = std::env::current_dir().context("getting current directory")?;
+        let path = PathBuf::from(planner);
+        let path = if path.is_relative() && path.components().count() > 1 {
+            cwd.join(path)
+        } else {
+            path
+        };
+        let planner = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("Cargo planner path is not UTF-8"))?;
+        let graph = run_eko_unit_graph(
+            &planner,
+            &cwd,
+            config,
+            &envs,
+            &request.cargo_build_args,
+            request.isolated,
+        )
+        .await?;
+        let host = discover_host_triple(&planner).await?;
+        return execute_configured_plan(
+            &planner,
+            &manifest_dir,
+            request,
+            config,
+            &envs,
+            graph,
+            &host,
+        )
+        .await;
+    }
     let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let host = discover_host_triple(&cargo_bin).await?;
     let manifest_dir = manifest_working_dir(&request.cargo_build_args)?;
@@ -414,7 +593,16 @@ pub(super) async fn execute_plan(
         .await?;
     }
 
-    execute_configured_plan(&cargo_bin, &manifest_dir, request, config, &envs, graph, &host).await
+    execute_configured_plan(
+        &cargo_bin,
+        &manifest_dir,
+        request,
+        config,
+        &envs,
+        graph,
+        &host,
+    )
+    .await
 }
 
 pub(super) async fn execute_configured_plan(
@@ -1964,6 +2152,68 @@ fn find_cargo_registry_crate(prefix: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_binary_selection_retains_selected_roots_and_dependencies() {
+        let args = [
+            "-p",
+            "app",
+            "--bin=app",
+            "--config",
+            "build.jobs=1",
+            "--bin",
+            "helper",
+        ]
+        .map(str::to_owned);
+        let (selection, forwarded) = BinarySelection::parse(&args).unwrap();
+        assert_eq!(forwarded, ["-p", "app", "--config", "build.jobs=1"]);
+
+        let unit = |name, kind, dependencies| {
+            json!({
+                "pkg_id": "app",
+                "target": { "name": name, "kind": [kind], "edition": "2024" },
+                "profile": {
+                    "name": "release", "opt_level": "3",
+                    "debug_assertions": false, "overflow_checks": false
+                },
+                "mode": "build",
+                "dependencies": dependencies
+            })
+        };
+        let fixture = json!({
+            "version": 1,
+            "roots": [0, 1, 2, 3],
+            "units": [
+                unit("other", "bin", json!([])),
+                unit("app_lib", "lib", json!([])),
+                unit("app", "bin", json!([{ "index": 1, "extern_crate_name": "app_lib" }])),
+                unit("helper", "bin", json!([]))
+            ]
+        });
+        let mut graph = serde_json::from_value(fixture.clone()).unwrap();
+        selection.apply(&mut graph).unwrap();
+        assert_eq!(graph.roots, [1, 2]);
+        assert_eq!(graph.units.len(), 3);
+        assert_eq!(graph.units[1].dependencies[0].index, 0);
+
+        let mut graph = serde_json::from_value(fixture.clone()).unwrap();
+        let args = ["--bins".to_owned()];
+        let (selection, forwarded) = BinarySelection::parse(&args).unwrap();
+        assert!(forwarded.is_empty());
+        selection.apply(&mut graph).unwrap();
+        assert_eq!(graph.roots, [0, 2, 3]);
+
+        let mut graph = serde_json::from_value(fixture).unwrap();
+        let args = ["--bin=app".to_owned(), "--bin=missing".to_owned()];
+        let (selection, _) = BinarySelection::parse(&args).unwrap();
+        assert!(
+            selection
+                .apply(&mut graph)
+                .unwrap_err()
+                .to_string()
+                .contains("missing")
+        );
+    }
 
     #[test]
     fn distinct_package_namespaces_prevent_collision() {

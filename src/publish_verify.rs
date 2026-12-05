@@ -28,6 +28,7 @@ pub(super) async fn verify(
     fs::create_dir_all(&out_dir)?;
 
     let mut cargo_build_args = vec![
+        "--release".to_owned(),
         "--manifest-path".to_owned(),
         root.join("Cargo.toml").display().to_string(),
     ];
@@ -53,21 +54,15 @@ pub(super) async fn verify(
     let planner = planner
         .into_string()
         .map_err(|_| anyhow::anyhow!("Cargo planner path is not UTF-8"))?;
-    let output = isolated_command(&planner)
-        .current_dir(temp.path())
-        .args(config)
-        .args(["eko-plan", "--unit-graph", "--release"])
-        .args(&cargo_build_args)
-        .output()
-        .await
-        .context("starting the Cargo EKO unit planner")?;
-    ensure!(
-        output.status.success(),
-        "Cargo EKO unit planning failed ({})",
-        output.status
-    );
-    let graph = serde_json::from_slice(&output.stdout)
-        .context("reading the configured package unit graph")?;
+    let graph = crate::plan::run_eko_unit_graph(
+        &planner,
+        temp.path(),
+        config,
+        &[],
+        &cargo_build_args,
+        true,
+    )
+    .await?;
     let host = crate::plan::discover_host_triple(&planner).await?;
     let plan = crate::plan::PlanRequest {
         isolated: true,
