@@ -21,6 +21,7 @@
 
 mod broker;
 mod cli;
+mod cleanup;
 mod config;
 mod plan;
 mod proxy;
@@ -51,6 +52,9 @@ async fn run() -> Result<()> {
 
     let mut args = cli::parse_args();
     cli::validate_build_driver_request(&args)?;
+    if cleanup::run(&args)? {
+        return Ok(());
+    }
     let plan_request =
         if args.build_driver.is_none() && args.cargo_args.first().is_some_and(|a| a == "plan") {
             if args.serve {

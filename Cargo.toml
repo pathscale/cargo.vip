@@ -1,6 +1,6 @@
 [package]
 name = "cargo-vip"
-version = "0.2.8"
+version = "0.2.9"
 include = ["Cargo.toml", "README.md", "LICENSE-APACHE", "LICENSE-MIT", "src/**"]
 publish = ["crates-io"]
 edition = "2024"
@@ -60,3 +60,6 @@ priority = 0
 [lints.clippy.struct_field_names]
 level = "allow"
 priority = 0
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

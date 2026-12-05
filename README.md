@@ -8,6 +8,12 @@ cargo install cargo-vip
 cargo vip build
 ```
 
+## Build artifact cleanup
+
+Run `cargo vip clean` from a workspace or member crate to delete its project target directory. Use `--manifest-path PATH` to select the workspace explicitly. A custom target must be inside the workspace and have a Cargo cache tag.
+
+On macOS and Linux, `cargo vip purge 30` removes shared dependency files last accessed at least 30 days ago. `cargo vip purge all` clears the shared store. Both commands leave the store lock in place and refuse when a compiler holds the lifecycle lock. Filesystem access times determine age.
+
 ## The problem
 
 Cargo authenticates to a registry with `Authorization: <token>`. Every
