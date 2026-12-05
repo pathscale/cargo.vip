@@ -68,7 +68,7 @@ function closure(graph, key) {
   return keys;
 }
 
-export function readPlans(dir, binaryName, langs, matchPins) {
+export function readPlanFiles(dir) {
   const plans = [];
   for (const file of sorted(readdirSync(dir))) {
     const m = /^(unit-\d+)(\.source-graph\.json)?$/.exec(file);
@@ -81,6 +81,11 @@ export function readPlans(dir, binaryName, langs, matchPins) {
     check(root && !plans.some(p => p.root.key === root.key), "missing or duplicate root at " + path);
     plans.push({ path, hash: sha(bytes), graph, root });
   }
+  return plans;
+}
+
+export function readPlans(dir, binaryName, langs, matchPins) {
+  const plans = readPlanFiles(dir);
   const bins = plans.filter(p => p.root.identity.kind === "binary" && p.root.identity.logical_target === binaryName);
   check(bins.length === 1, "expected one binary graph for " + binaryName);
   const full = bins[0].graph;

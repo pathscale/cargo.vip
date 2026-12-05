@@ -2,7 +2,7 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { collect, depInputs } from "../src/n3.mjs";
+import { collect, depInputs, readPlanFiles } from "../src/n3.mjs";
 
 const scratch = [];
 afterEach(() => {
@@ -202,6 +202,17 @@ test("64 independent roots keep the complete binary closure and all input graph 
   expect(r.rows.length).toBe(64);
   expect(r.rows.find(row => row.link_included).timed_units.length).toBe(66);
   for (const row of r.rows) expect(r.inputs[join(f.plan, row.root + ".source-graph.json")]).toHaveLength(64);
+});
+
+test("readPlanFiles reads both plan layouts and records graph hashes", () => {
+  const f = fixture();
+  collect(f.job);
+  const plans = readPlanFiles(join(f.dir, "matched-plan"));
+  expect(plans).toHaveLength(3);
+  expect(plans.map(plan => plan.root.key)).toEqual(["unit-0", "unit-1", "unit-2"]);
+  for (const plan of plans) {
+    expect(plan.hash).toBe(read(join(f.dir, "reference.json")).inputs[plan.path]);
+  }
 });
 
 for (const [label, mutate, diagnostic] of [
