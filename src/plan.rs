@@ -228,7 +228,7 @@ fn has_explicit_target_arg(args: &[String]) -> bool {
 
 /// Query Cargo's merged configuration without leaking the unit-graph-only bootstrap
 /// override into the environment that native build scripts will observe.
-async fn build_script_bootstrap(
+pub(crate) async fn build_script_bootstrap(
     cargo_bin: &str,
     manifest_dir: &Path,
     config: &[String],

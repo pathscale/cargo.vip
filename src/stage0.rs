@@ -1017,7 +1017,7 @@ async fn drive(request: &Request, config: &[String], envs: &[(String, String)]) 
     Ok(i32::from(!status.success()))
 }
 
-fn widened(value: &str) -> bool {
+pub(crate) fn widened(value: &str) -> bool {
     value.split(',').any(|entry| entry.trim() == "1")
 }
 

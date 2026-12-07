@@ -54,6 +54,7 @@ pub(super) async fn verify(
     let planner = planner
         .into_string()
         .map_err(|_| anyhow::anyhow!("Cargo planner path is not UTF-8"))?;
+    let config = &bootstrap_config(&planner, request, config).await?;
     let graph = crate::plan::run_eko_unit_graph(
         &planner,
         temp.path(),
@@ -76,6 +77,30 @@ pub(super) async fn verify(
         ..Default::default()
     };
     crate::plan::execute_configured_plan(&planner, &root, &plan, config, &[], graph, &host).await
+}
+
+/// `cargo publish` verifies inside the workspace, so build scripts see the workspace's
+/// `env.RUSTC_BOOTSTRAP` crate list. The unpacked copy sits outside it; carry the list over.
+async fn bootstrap_config(planner: &str, request: &Request, config: &[String]) -> Result<Vec<String>> {
+    let mut config = config.to_vec();
+    let manifest_dir = request
+        .manifest_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let bootstrap =
+        crate::plan::build_script_bootstrap(planner, manifest_dir, &config, &[], &[], true).await?;
+    if let Some(value) = bootstrap {
+        ensure!(
+            !crate::stage0::widened(&value),
+            "the workspace sets RUSTC_BOOTSTRAP to 1; only a list of crate names is allowed"
+        );
+        config.extend([
+            "--config".to_owned(),
+            format!("env.RUSTC_BOOTSTRAP={}", serde_json::to_string(&value)?),
+        ]);
+    }
+    Ok(config)
 }
 
 pub(super) fn isolated_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
