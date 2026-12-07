@@ -1164,20 +1164,21 @@ pub(super) fn emit_source_graphs_from_json(
     .collect())
 }
 
-/// Backend cfgs that keep `RustCrypto` crates on their portable code paths when compiled
-/// against bootstrap language roots. Their aarch64 backends import NEON,
-/// AES, PMULL and SHA2 intrinsics (`vst1q_u8`, `vaeseq_u8`, `vsha256hq_u32`, `vaddq_u32`)
-/// that the bootstrap `core::arch::aarch64` does not provide. The cfg names and values are
-/// the ones each crate documents for forcing its software backend.
+/// Backend cfgs that keep `RustCrypto` and `dalek` crates on their portable code paths when
+/// compiled against bootstrap language roots. Their aarch64 and x86_64 SIMD backends import
+/// NEON/AES/SHA2 and AVX2/AVX512 intrinsics that bootstrap `core::arch` does not provide.
+/// The cfg names and values are the ones each crate documents for forcing its software backend.
 fn bootstrap_portable_backend_cfg(package_name: &str, triple: &str) -> Vec<String> {
-    if !triple.starts_with("aarch64") {
+    if !triple.starts_with("aarch64") && !triple.starts_with("x86_64") {
         return Vec::new();
     }
     let cfg: &[&str] = match package_name {
-        "aes" => &["aes_backend=\"soft\""],
-        "polyval" => &["polyval_backend=\"soft\""],
-        "chacha20" => &["chacha20_backend=\"soft\""],
-        "sha2" => &["sha2_backend=\"soft\""],
+        "aes" => &["aes_backend=\"soft\"", "aes_force_soft"],
+        "polyval" => &["polyval_backend=\"soft\"", "polyval_force_soft"],
+        "poly1305" => &["poly1305_backend=\"soft\"", "poly1305_force_soft"],
+        "chacha20" => &["chacha20_backend=\"soft\"", "chacha20_force_soft"],
+        "sha2" => &["sha2_backend=\"soft\"", "sha2_force_soft"],
+        "curve25519-dalek" => &["curve25519_dalek_backend=\"serial\""],
         _ => &[],
     };
     cfg.iter().map(|entry| (*entry).to_owned()).collect()
