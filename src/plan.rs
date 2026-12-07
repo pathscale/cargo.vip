@@ -494,10 +494,15 @@ pub(super) async fn run_eko_unit_graph(
         .output()
         .await
         .context("starting the Cargo EKO unit planner")?;
+    // An isolated planner's stderr is captured rather than inherited; carry it in the
+    // error so a refused publish says why. The isolated environment holds no credentials.
     ensure!(
         output.status.success(),
-        "Cargo EKO unit planning failed ({})",
-        output.status
+        "Cargo EKO unit planning failed ({}){}",
+        output.status,
+        first_diagnostic(&output.stderr)
+            .map(|diagnostic| format!(": {diagnostic}"))
+            .unwrap_or_default()
     );
     let mut graph: SerializedUnitGraph = serde_json::from_slice(&output.stdout)
         .context("reading the configured package unit graph")?;
@@ -2071,7 +2076,15 @@ async fn compile_emitted_graphs(
             stderr_path.display(),
         ));
         if !output.status.success() {
-            failures.push(format!("{root_key} ({status})"));
+            // The logs live in out_dir, which a publish verification deletes on exit,
+            // so the refusal has to travel in the error itself.
+            let diagnostic = first_diagnostic(&output.stderr)
+                .or_else(|| first_diagnostic(&output.stdout))
+                .unwrap_or_else(|| "no compiler output".to_owned());
+            failures.push(format!(
+                "{root_key} {} ({status}): {diagnostic}",
+                item.target_name
+            ));
         } else if let Some(err) = receipt_err {
             failures.push(format!("{root_key} ({err})"));
         } else if let Some(image_path) = find_published_source_image(&obj_dir, &output.stdout) {
@@ -2112,11 +2125,38 @@ async fn compile_emitted_graphs(
     println!("COMPILE-SUMMARY path={}", summary_path.display());
     if !failures.is_empty() {
         bail!(
-            "source-graph compilation failed for: {}",
-            failures.join(", ")
+            "source-graph compilation failed for:\n  {}",
+            failures.join("\n  ")
         );
     }
     Ok(())
+}
+
+/// The first non-empty lines of a compiler's output, bounded so one refusal list
+/// cannot flood the error.
+fn first_diagnostic(output: &[u8]) -> Option<String> {
+    const MAX_LINES: usize = 3;
+    const MAX_CHARS: usize = 2000;
+    let text = String::from_utf8_lossy(output);
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(MAX_LINES)
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut joined = lines.join(" | ");
+    if joined.len() > MAX_CHARS {
+        let cut = (0..=MAX_CHARS)
+            .rev()
+            .find(|&i| joined.is_char_boundary(i))
+            .unwrap_or(0);
+        joined.truncate(cut);
+        joined.push_str("...");
+    }
+    Some(joined)
 }
 
 fn find_cargo_registry_crate(prefix: &str) -> Option<PathBuf> {
