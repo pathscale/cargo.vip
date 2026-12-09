@@ -226,6 +226,116 @@ fn has_explicit_target_arg(args: &[String]) -> bool {
         .any(|arg| arg == "--target" || arg.starts_with("--target="))
 }
 
+/// The Solana triples ekod emits for (ekod/src/driver/owned_sbpf.rs).
+const SOLANA_SPEC_TRIPLES: [&str; 3] =
+    ["sbpfv3-solana-solana", "sbpf-solana-solana", "sbf-solana-solana"];
+
+/// A stable host rustc has no Solana target, so Cargo's target-info probe (`rustc - --print
+/// cfg ...`, which plan sends to rustc directly with no wrapper) refuses the triple before any
+/// unit is planned. Plan compiles nothing with rustc, so the triple is swapped for a generated
+/// target specification named `<triple>.json` that only has to answer the probe. Returns the
+/// rewritten arguments and whether a specification was substituted.
+fn solana_target_spec_args(args: &[String]) -> Result<(Vec<String>, bool)> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut substituted = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            out.push(arg.clone());
+            out.extend(iter.cloned());
+            break;
+        }
+        let (triple, joined) = if arg == "--target" {
+            let Some(value) = iter.next() else {
+                out.push(arg.clone());
+                break;
+            };
+            (value.clone(), false)
+        } else if let Some(value) = arg.strip_prefix("--target=") {
+            (value.to_owned(), true)
+        } else {
+            out.push(arg.clone());
+            continue;
+        };
+        let value = if SOLANA_SPEC_TRIPLES.contains(&triple.as_str()) {
+            substituted = true;
+            write_solana_target_spec(&triple)?
+        } else {
+            triple
+        };
+        if joined {
+            out.push(format!("--target={value}"));
+        } else {
+            out.push("--target".into());
+            out.push(value);
+        }
+    }
+    Ok((out, substituted))
+}
+
+/// Writes `<tmp>/cargo-vip/target-specs/<triple>.json`. The file stem is the triple so the
+/// unit graph's platform maps back to it. LLVM's `bpfel` backend answers the probe; `arch`,
+/// `os` and `vendor` give the cfgs Solana crates test (`target_os = "solana"`,
+/// `target_arch = "sbf"`).
+fn write_solana_target_spec(triple: &str) -> Result<String> {
+    let dir = std::env::temp_dir().join("cargo-vip").join("target-specs");
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let spec = json!({
+        "llvm-target": "bpfel",
+        "data-layout": "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
+        "arch": "sbf",
+        "os": "solana",
+        "vendor": "solana",
+        "env": "",
+        "target-endian": "little",
+        "target-pointer-width": 64,
+        "target-c-int-width": 32,
+        "max-atomic-width": 64,
+        "panic-strategy": "abort",
+        "singlethread": true,
+    });
+    let path = dir.join(format!("{triple}.json"));
+    let staging = dir.join(format!("{triple}.json.{}", std::process::id()));
+    fs::write(&staging, serde_json::to_vec_pretty(&spec)?)
+        .with_context(|| format!("writing {}", staging.display()))?;
+    fs::rename(&staging, &path).with_context(|| format!("installing {}", path.display()))?;
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("target specification path is not UTF-8"))
+}
+
+/// Cargo reports a specification target's platform as the specification path.
+fn solana_spec_triple(platform: &str) -> Option<&'static str> {
+    if !platform.ends_with(".json") {
+        return None;
+    }
+    let stem = Path::new(platform).file_stem()?.to_str()?;
+    SOLANA_SPEC_TRIPLES.iter().copied().find(|triple| *triple == stem)
+}
+
+/// rustc gates target specification files behind `-Zunstable-options` (accepted on stable
+/// because the unit-graph run sets `RUSTC_BOOTSTRAP=1`). Cargo forwards target rustflags to
+/// the probe, so the flag is appended to the caller's environment rustflags.
+fn spec_target_rustflags(envs: &[(String, String)]) -> String {
+    let lookup = |key: &str| {
+        envs.iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(key).ok())
+    };
+    let mut flags: Vec<String> = match lookup("CARGO_ENCODED_RUSTFLAGS") {
+        Some(value) => value.split('\x1f').filter(|flag| !flag.is_empty()).map(str::to_owned).collect(),
+        None => lookup("RUSTFLAGS")
+            .map(|value| value.split_whitespace().map(str::to_owned).collect())
+            .unwrap_or_default(),
+    };
+    if !flags.iter().any(|flag| flag == "-Zunstable-options") {
+        flags.push("-Zunstable-options".into());
+    }
+    flags.join("\x1f")
+}
+
 /// Query Cargo's merged configuration without leaking the unit-graph-only bootstrap
 /// override into the environment that native build scripts will observe.
 pub(crate) async fn build_script_bootstrap(
@@ -333,6 +443,7 @@ pub(super) async fn run_cargo_unit_graph(
     cargo_build_args: &[String],
     extra_target: Option<&str>,
 ) -> Result<SerializedUnitGraph> {
+    let (cargo_build_args, solana_spec) = solana_target_spec_args(cargo_build_args)?;
     let mut command = tokio::process::Command::new(cargo_bin);
     command
         .current_dir(manifest_dir)
@@ -342,8 +453,14 @@ pub(super) async fn run_cargo_unit_graph(
         .arg("build")
         .arg("-Z")
         .arg("unstable-options")
-        .arg("--unit-graph")
-        .args(cargo_build_args);
+        .arg("--unit-graph");
+    if solana_spec {
+        command.arg("-Z").arg("json-target-spec");
+    }
+    command.args(&cargo_build_args);
+    if solana_spec {
+        command.env("CARGO_ENCODED_RUSTFLAGS", spec_target_rustflags(envs));
+    }
     if let Some(target) = extra_target {
         command.arg("--target").arg(target);
     }
@@ -359,13 +476,20 @@ pub(super) async fn run_cargo_unit_graph(
         std::process::exit(output.status.code().unwrap_or(1));
     }
 
-    let graph: SerializedUnitGraph =
+    let mut graph: SerializedUnitGraph =
         serde_json::from_slice(&output.stdout).context("parsing Cargo `--unit-graph` JSON")?;
     ensure!(
         graph.version == 1,
         "unsupported Cargo `--unit-graph` schema version {}",
         graph.version
     );
+    if solana_spec {
+        for unit in &mut graph.units {
+            if let Some(triple) = unit.platform.as_deref().and_then(solana_spec_triple) {
+                unit.platform = Some(triple.to_owned());
+            }
+        }
+    }
     Ok(graph)
 }
 
@@ -1039,7 +1163,17 @@ fn build_language_roots(
     Ok((roots, language_units))
 }
 
+fn is_solana_triple(triple: &str) -> bool {
+    triple.ends_with("-solana-solana")
+        || triple == "solana-solana"
+        || triple.starts_with("sbf-")
+        || triple.starts_with("sbpf")
+}
+
 fn effective_panic_strategy(unit: &SerializedUnit) -> &str {
+    if unit.platform.as_deref().is_some_and(is_solana_triple) {
+        return "abort";
+    }
     match unit.profile.panic.as_deref() {
         Some("unwind") => "unwind",
         Some("immediate-abort") => "immediate-abort",
@@ -1069,20 +1203,25 @@ struct TargetCodegen<'a> {
 /// declares. They still receive the codegen flags.
 fn apply_target_codegen(unit: &mut Value, codegen: &TargetCodegen<'_>, with_cfg: bool) {
     let is_target = unit["identity"]["role"].as_str() == Some("target");
+    let is_solana = unit["identity"]["target_triple"]
+        .as_str()
+        .is_some_and(is_solana_triple);
     if is_target {
-        if let Some(cpu) = codegen.target_cpu {
-            if codegen.cpu_flag {
-                if let Some(flags) = unit["semantics"]["rustflags"].as_array_mut() {
-                    flags.push(json!(format!("-Ctarget-cpu={cpu}")));
+        if !is_solana {
+            if let Some(cpu) = codegen.target_cpu {
+                if codegen.cpu_flag {
+                    if let Some(flags) = unit["semantics"]["rustflags"].as_array_mut() {
+                        flags.push(json!(format!("-Ctarget-cpu={cpu}")));
+                    }
                 }
-            }
-            if with_cfg {
-                let cpu_cfg = json!(format!("eko_cpu=\"{cpu}\""));
-                if let Some(cfg) = unit["identity"]["cfg"].as_array_mut() {
-                    cfg.push(cpu_cfg.clone());
-                }
-                if let Some(cfg) = unit.get_mut("cfg").and_then(Value::as_array_mut) {
-                    cfg.push(cpu_cfg);
+                if with_cfg {
+                    let cpu_cfg = json!(format!("eko_cpu=\"{cpu}\""));
+                    if let Some(cfg) = unit["identity"]["cfg"].as_array_mut() {
+                        cfg.push(cpu_cfg.clone());
+                    }
+                    if let Some(cfg) = unit.get_mut("cfg").and_then(Value::as_array_mut) {
+                        cfg.push(cpu_cfg);
+                    }
                 }
             }
         }
