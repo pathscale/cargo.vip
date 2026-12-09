@@ -676,15 +676,7 @@ pub(super) async fn resolve_active_registries(
         || file.key_id.is_some()
         || file.key_secret.is_some();
     let candidates = collect_candidate_tokens(&args.token, |key| std::env::var(key).ok());
-    if offline
-        && !static_key
-        && candidates.is_empty()
-        && file.registry.is_empty()
-        && file.token.is_none()
-        && active
-            .iter()
-            .all(|(name, _)| std::env::var_os(token_env(name)).is_none())
-    {
+    if offline {
         return Ok((Vec::new(), publish_target));
     }
     if !static_key {
