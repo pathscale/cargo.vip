@@ -80,6 +80,7 @@ pub(super) struct PackageCoords {
 
 pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
     let mut request = PlanRequest::default();
+    let mut cargo_config = Vec::new();
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
         if let Some(roots) = language_roots_arg(arg, &mut iter)? {
@@ -114,6 +115,9 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
                 request.rustflags.push(next_value(&mut iter, arg)?);
             }
             "--no-target-cpu-flag" => request.no_target_cpu_flag = true,
+            "--config" => {
+                cargo_config.push(plan_config_value(&next_value(&mut iter, arg)?)?);
+            }
             other => {
                 if let Some(value) = other.strip_prefix("--emit-source-graph=") {
                     ensure!(!value.is_empty(), "--emit-source-graph needs a path");
@@ -137,12 +141,21 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
                 } else if let Some(value) = other.strip_prefix("--rustflag=") {
                     ensure!(!value.is_empty(), "--rustflag needs a flag");
                     request.rustflags.push(value.to_owned());
+                } else if let Some(value) = other.strip_prefix("--config=") {
+                    cargo_config.push(plan_config_value(value)?);
                 } else {
                     request.cargo_build_args.push(arg.clone());
                 }
             }
         }
     }
+    // Forwarded verbatim as `--config KEY=VALUE`, ahead of any `--` so Cargo reads it as its own.
+    let mut forwarded: Vec<String> = cargo_config
+        .into_iter()
+        .flat_map(|value| ["--config".to_owned(), value])
+        .collect();
+    forwarded.append(&mut request.cargo_build_args);
+    request.cargo_build_args = forwarded;
     if request.compile_with.is_some() {
         ensure!(
             request.socket.is_some() || compiler_socket_env().is_some(),
@@ -154,6 +167,14 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
         );
     }
     Ok(request)
+}
+
+fn plan_config_value(value: &str) -> Result<String> {
+    ensure!(
+        value.split_once('=').is_some_and(|(key, _)| !key.is_empty()),
+        "--config needs KEY=VALUE, got {value:?}"
+    );
+    Ok(value.to_owned())
 }
 
 fn compiler_socket_env() -> Option<std::ffi::OsString> {
