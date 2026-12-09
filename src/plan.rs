@@ -24,6 +24,8 @@ pub(super) struct PlanRequest {
     pub(super) target_cpu: Option<String>,
     pub(super) rustflags: Vec<String>,
     pub(super) no_target_cpu_flag: bool,
+    /// `--unit-cfg <package>=<cfg>`: extra cfg on that package's target units (e.g. enzo).
+    pub(super) unit_cfg: Vec<(String, String)>,
     pub(super) cargo_build_args: Vec<String>,
 }
 
@@ -115,6 +117,11 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
                 request.rustflags.push(next_value(&mut iter, arg)?);
             }
             "--no-target-cpu-flag" => request.no_target_cpu_flag = true,
+            "--unit-cfg" => {
+                let v = next_value(&mut iter, arg)?;
+                let (pkg, cfg) = v.split_once('=').ok_or_else(|| anyhow::anyhow!("--unit-cfg expects <package>=<cfg>, got {v}"))?;
+                request.unit_cfg.push((pkg.to_string(), cfg.to_string()));
+            }
             "--config" => {
                 cargo_config.push(plan_config_value(&next_value(&mut iter, arg)?)?);
             }
@@ -795,6 +802,7 @@ pub(super) async fn execute_configured_plan(
             target_cpu: request.target_cpu.as_deref(),
             cpu_flag: !request.no_target_cpu_flag,
             rustflags: &request.rustflags,
+            unit_cfg: &request.unit_cfg,
         };
         let emitted = emit_source_graphs(
             &selected_roots,
@@ -1217,6 +1225,7 @@ struct TargetCodegen<'a> {
     target_cpu: Option<&'a str>,
     cpu_flag: bool,
     rustflags: &'a [String],
+    unit_cfg: &'a [(String, String)],
 }
 
 /// `with_cfg` is false for language-root and injected sysroot units: the compile driver matches a language
@@ -1248,6 +1257,17 @@ fn apply_target_codegen(unit: &mut Value, codegen: &TargetCodegen<'_>, with_cfg:
         }
         if let Some(flags) = unit["semantics"]["rustflags"].as_array_mut() {
             flags.extend(codegen.rustflags.iter().map(|flag| json!(flag)));
+        }
+        let pkg = unit["identity"]["package_name"].as_str().unwrap_or("").to_string();
+        for (p, c) in codegen.unit_cfg {
+            if *p == pkg {
+                if let Some(cfg) = unit["identity"]["cfg"].as_array_mut() {
+                    cfg.push(json!(c));
+                }
+                if let Some(cfg) = unit.get_mut("cfg").and_then(Value::as_array_mut) {
+                    cfg.push(json!(c));
+                }
+            }
         }
     }
     canonicalize_unit_cfg(unit);
@@ -2533,6 +2553,7 @@ mod tests {
             target_cpu: Some("graviton3"),
             cpu_flag: true,
             rustflags: &rustflags,
+            unit_cfg: &[],
         };
         apply_target_codegen(&mut unit, &codegen, true);
         let expected_cfg = json!(["eko_cpu=\"graviton3\"", "sha2_backend=\"soft\""]);
@@ -2563,6 +2584,7 @@ mod tests {
             target_cpu: Some("graviton3"),
             cpu_flag: true,
             rustflags: &["-Copt-level=3".to_owned()],
+            unit_cfg: &[],
         };
         apply_target_codegen(&mut unit, &codegen, true);
         assert_eq!(unit["identity"]["cfg"], json!(["a", "z"]));
@@ -2621,6 +2643,7 @@ mod tests {
             target_cpu: Some("graviton4"),
             cpu_flag: true,
             rustflags: &["-C".to_owned(), "link-arg=--image-base=0x400000".to_owned()],
+            unit_cfg: &[],
         };
         let emitted = emit_source_graphs(
             &graph.roots,
