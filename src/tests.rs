@@ -1319,7 +1319,7 @@ fn missing_selected_bucket_reports_login_command() {
 fn missing_bucket_error_names_the_login_command() {
     assert_eq!(
         registry::missing_token_message("beta"),
-        "no token stored for registry bucket `beta`; run `cargo vip login` and enter a token for this bucket"
+        "no token stored for registry bucket `beta`; run `cargo vip login` and enter a token for this bucket\ncargo vip - Did you forget to use agent-secrets-cli? You may need this for secure login"
     );
 }
 

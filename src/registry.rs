@@ -5,6 +5,9 @@ use anyhow::{Context, Result, bail};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+const LOGIN_HINT: &str =
+    "cargo vip - Did you forget to use agent-secrets-cli? You may need this for secure login";
+
 /// Where credentials come from.
 ///
 /// Tigris has no STS: access keys are long-lived, so fetching per run buys no
@@ -121,7 +124,7 @@ pub(super) fn stored_token_source(
         }
         ([], None) => bail!(
             "not logged in: run `cargo vip login` or set CARGO_VIP_TOKEN, or pass \
-             --key-id/--key-secret with --bucket to use a key directly"
+             --key-id/--key-secret with --bucket to use a key directly\n{LOGIN_HINT}"
         ),
         _ => bail!(
             "more than one registry token is stored; set [registries.{registry}].index \
@@ -471,7 +474,7 @@ pub(super) fn resolve_registry_with(
 
 pub(super) fn missing_token_message(bucket: &str) -> String {
     format!(
-        "no token stored for registry bucket `{bucket}`; run `cargo vip login` and enter a token for this bucket"
+        "no token stored for registry bucket `{bucket}`; run `cargo vip login` and enter a token for this bucket\n{LOGIN_HINT}"
     )
 }
 
