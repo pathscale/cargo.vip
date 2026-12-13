@@ -54,6 +54,11 @@ pub(super) fn run(args: &Args) -> Result<bool> {
 }
 
 fn clean(args: &[String]) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Workspace {
+        workspace_root: PathBuf,
+        target_directory: PathBuf,
+    }
     let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     cmd.args([
         "metadata",
@@ -80,11 +85,6 @@ fn clean(args: &[String]) -> Result<()> {
         "workspace lookup failed: {}",
         String::from_utf8_lossy(&result.stderr)
     );
-    #[derive(serde::Deserialize)]
-    struct Workspace {
-        workspace_root: PathBuf,
-        target_directory: PathBuf,
-    }
     let info: Workspace = serde_json::from_slice(&result.stdout)?;
     let root = info.workspace_root.canonicalize()?;
     let target = info.target_directory;
@@ -143,11 +143,10 @@ fn exclusive(root: &Path) -> Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(root.join(".eko-lifecycle"))?;
     let m = lock.metadata()?;
+    #[allow(clippy::verbose_bit_mask)]
+    let has_valid_mode = m.mode() & 0o077 == 0;
     ensure!(
-        m.is_file()
-            && m.nlink() == 1
-            && m.mode() & 0o077 == 0
-            && m.uid() == unsafe { libc::geteuid() },
+        m.is_file() && m.nlink() == 1 && has_valid_mode && m.uid() == unsafe { libc::geteuid() },
         "invalid shared store lock"
     );
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {

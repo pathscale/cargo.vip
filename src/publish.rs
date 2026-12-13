@@ -66,11 +66,7 @@ pub struct Request {
 /// # Errors
 /// If the crate may not be published here, cannot be packaged, or a write
 /// fails.
-pub async fn publish(
-    target: &Target<'_>,
-    req: &Request,
-    config: &[String],
-) -> Result<()> {
+pub async fn publish(target: &Target<'_>, req: &Request, config: &[String]) -> Result<()> {
     let metadata = cargo_metadata(&req.manifest_path, config).await?;
     let package = metadata.package_at(&req.manifest_path)?;
     package.publishes_to(&req.registry)?;
@@ -96,7 +92,8 @@ pub async fn publish(
         // still print.
         .args(["package", "--quiet", "--no-verify", "--manifest-path"])
         .arg(&req.manifest_path)
-        .arg("--target-dir").arg(package_dir.path())
+        .arg("--target-dir")
+        .arg(package_dir.path())
         .status()
         .await
         .context("running cargo package")?;
@@ -104,7 +101,8 @@ pub async fn publish(
         bail!("cargo package failed");
     }
 
-    let tarball_path = package_dir.path()
+    let tarball_path = package_dir
+        .path()
         .join("package")
         .join(format!("{}-{}.crate", package.name, package.version));
     let tarball = std::fs::read(&tarball_path)

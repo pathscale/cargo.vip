@@ -199,15 +199,26 @@ pub(super) fn publish_request(
     let mut language_roots = None;
     let mut rest = rest.iter().map(String::as_str);
     while let Some(arg) = rest.next() {
-        let (name, inline) = arg.split_once('=').map_or((arg, None), |(n, v)| (n, Some(v)));
-        let mut value = || inline.or_else(|| rest.next()).filter(|v| !v.is_empty())
-            .with_context(|| format!("{name} needs a value"));
+        let (name, inline) = arg
+            .split_once('=')
+            .map_or((arg, None), |(n, v)| (n, Some(v)));
+        let mut value = || {
+            inline
+                .or_else(|| rest.next())
+                .filter(|v| !v.is_empty())
+                .with_context(|| format!("{name} needs a value"))
+        };
         match name {
             "--manifest-path" => manifest_path = value()?.into(),
             "--target" => target = Some(value()?.to_owned()),
             "--features" => features.push(value()?.to_owned()),
-            "--language-roots" => language_roots = Some(PathBuf::from(value()?).canonicalize()
-                .context("locating compiler language sources")?),
+            "--language-roots" => {
+                language_roots = Some(
+                    PathBuf::from(value()?)
+                        .canonicalize()
+                        .context("locating compiler language sources")?,
+                );
+            }
             "--dry-run" if inline.is_none() => dry_run = true,
             "--all-features" if inline.is_none() => all_features = true,
             "--no-default-features" if inline.is_none() => no_default_features = true,

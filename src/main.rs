@@ -20,8 +20,8 @@
 //! nothing is left behind when it exits.
 
 mod broker;
-mod cli;
 mod cleanup;
+mod cli;
 mod config;
 mod plan;
 mod proxy;
@@ -44,6 +44,7 @@ fn main() -> Result<()> {
 }
 
 #[tokio::main]
+#[allow(clippy::too_many_lines)]
 async fn run() -> Result<()> {
     tracing_subscriber::fmt()
         .with_target(false)

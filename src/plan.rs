@@ -10,6 +10,7 @@ use std::time::Instant;
 /// Options extracted from `cargo vip plan ...` before forwarding Cargo flags to
 /// `$CARGO build -Z unstable-options --unit-graph`.
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub(super) struct PlanRequest {
     pub(super) isolated: bool,
     pub(super) emit_source_graph: Option<PathBuf>,
@@ -119,7 +120,9 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
             "--no-target-cpu-flag" => request.no_target_cpu_flag = true,
             "--unit-cfg" => {
                 let v = next_value(&mut iter, arg)?;
-                let (pkg, cfg) = v.split_once('=').ok_or_else(|| anyhow::anyhow!("--unit-cfg expects <package>=<cfg>, got {v}"))?;
+                let (pkg, cfg) = v.split_once('=').ok_or_else(|| {
+                    anyhow::anyhow!("--unit-cfg expects <package>=<cfg>, got {v}")
+                })?;
                 request.unit_cfg.push((pkg.to_string(), cfg.to_string()));
             }
             "--config" => {
@@ -178,7 +181,9 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
 
 fn plan_config_value(value: &str) -> Result<String> {
     ensure!(
-        value.split_once('=').is_some_and(|(key, _)| !key.is_empty()),
+        value
+            .split_once('=')
+            .is_some_and(|(key, _)| !key.is_empty()),
         "--config needs KEY=VALUE, got {value:?}"
     );
     Ok(value.to_owned())
@@ -254,9 +259,12 @@ fn has_explicit_target_arg(args: &[String]) -> bool {
         .any(|arg| arg == "--target" || arg.starts_with("--target="))
 }
 
-/// The Solana triples ekod emits for (ekod/src/driver/owned_sbpf.rs).
-const SOLANA_SPEC_TRIPLES: [&str; 3] =
-    ["sbpfv3-solana-solana", "sbpf-solana-solana", "sbf-solana-solana"];
+/// The Solana triples ekod emits for (`ekod/src/driver/owned_sbpf.rs`).
+const SOLANA_SPEC_TRIPLES: [&str; 3] = [
+    "sbpfv3-solana-solana",
+    "sbpf-solana-solana",
+    "sbf-solana-solana",
+];
 
 /// A stable host rustc has no Solana target, so Cargo's target-info probe (`rustc - --print
 /// cfg ...`, which plan sends to rustc directly with no wrapper) refuses the triple before any
@@ -334,11 +342,17 @@ fn write_solana_target_spec(triple: &str) -> Result<String> {
 
 /// Cargo reports a specification target's platform as the specification path.
 fn solana_spec_triple(platform: &str) -> Option<&'static str> {
-    if !platform.ends_with(".json") {
+    if !Path::new(platform)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
         return None;
     }
     let stem = Path::new(platform).file_stem()?.to_str()?;
-    SOLANA_SPEC_TRIPLES.iter().copied().find(|triple| *triple == stem)
+    SOLANA_SPEC_TRIPLES
+        .iter()
+        .copied()
+        .find(|triple| *triple == stem)
 }
 
 /// rustc gates target specification files behind `-Zunstable-options` (accepted on stable
@@ -353,7 +367,11 @@ fn spec_target_rustflags(envs: &[(String, String)]) -> String {
             .or_else(|| std::env::var(key).ok())
     };
     let mut flags: Vec<String> = match lookup("CARGO_ENCODED_RUSTFLAGS") {
-        Some(value) => value.split('\x1f').filter(|flag| !flag.is_empty()).map(str::to_owned).collect(),
+        Some(value) => value
+            .split('\x1f')
+            .filter(|flag| !flag.is_empty())
+            .map(str::to_owned)
+            .collect(),
         None => lookup("RUSTFLAGS")
             .map(|value| value.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default(),
@@ -366,6 +384,7 @@ fn spec_target_rustflags(envs: &[(String, String)]) -> String {
 
 /// Query Cargo's merged configuration without leaking the unit-graph-only bootstrap
 /// override into the environment that native build scripts will observe.
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn build_script_bootstrap(
     cargo_bin: &str,
     manifest_dir: &Path,
@@ -377,17 +396,28 @@ pub(crate) async fn build_script_bootstrap(
     let mut config_args = config.to_vec();
     let mut args = cargo_build_args.iter();
     while let Some(arg) = args.next() {
-        if arg == "--" { break; }
+        if arg == "--" {
+            break;
+        }
         if arg == "--config" || arg == "-Z" {
             config_args.push(arg.clone());
-            config_args.push(args.next().context("missing Cargo configuration argument")?.clone());
+            config_args.push(
+                args.next()
+                    .context("missing Cargo configuration argument")?
+                    .clone(),
+            );
         } else if arg.starts_with("--config=") || arg.starts_with("-Z") {
             config_args.push(arg.clone());
         }
     }
     let query = || {
-        let mut command = if isolated { crate::publish_verify::isolated_command(cargo_bin) } else { tokio::process::Command::new(cargo_bin) };
-        command.current_dir(manifest_dir)
+        let mut command = if isolated {
+            crate::publish_verify::isolated_command(cargo_bin)
+        } else {
+            tokio::process::Command::new(cargo_bin)
+        };
+        command
+            .current_dir(manifest_dir)
             .envs(envs.iter().cloned())
             .env("RUSTC_BOOTSTRAP", "1")
             .args(&config_args)
@@ -399,39 +429,70 @@ pub(crate) async fn build_script_bootstrap(
         .output()
         .await
         .context("reading merged Cargo configuration for build scripts")?;
-    ensure!(output.status.success(), "Cargo config get failed: {}", output.status);
-    let merged: Value = serde_json::from_slice(&output.stdout)
-        .context("parsing merged Cargo configuration")?;
+    ensure!(
+        output.status.success(),
+        "Cargo config get failed: {}",
+        output.status
+    );
+    let merged: Value =
+        serde_json::from_slice(&output.stdout).context("parsing merged Cargo configuration")?;
     let configured = merged.get("env").and_then(|env| env.get("RUSTC_BOOTSTRAP"));
     let caller = match envs.iter().rev().find(|(key, _)| key == "RUSTC_BOOTSTRAP") {
         Some((_, value)) => Some(std::ffi::OsString::from(value.as_str())),
         None if !isolated => std::env::var_os("RUSTC_BOOTSTRAP"),
         None => None,
     };
-    let caller_utf8 = || caller.clone()
-        .map(|value| value.into_string().map_err(|_| anyhow::anyhow!("RUSTC_BOOTSTRAP is not UTF-8")))
-        .transpose();
-    let Some(configured) = configured else { return caller_utf8(); };
+    let caller_utf8 = || {
+        caller
+            .clone()
+            .map(|value| {
+                value
+                    .into_string()
+                    .map_err(|_| anyhow::anyhow!("RUSTC_BOOTSTRAP is not UTF-8"))
+            })
+            .transpose()
+    };
+    let Some(configured) = configured else {
+        return caller_utf8();
+    };
     let (value, force, relative) = match configured {
         Value::String(value) => (value.as_str(), false, false),
         Value::Object(table) => (
-            table.get("value").and_then(Value::as_str).context("env.RUSTC_BOOTSTRAP.value must be a string")?,
+            table
+                .get("value")
+                .and_then(Value::as_str)
+                .context("env.RUSTC_BOOTSTRAP.value must be a string")?,
             table.get("force").and_then(Value::as_bool).unwrap_or(false),
-            table.get("relative").and_then(Value::as_bool).unwrap_or(false),
+            table
+                .get("relative")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         ),
         _ => bail!("env.RUSTC_BOOTSTRAP must be a string or table"),
     };
-    if !force && caller.is_some() { return caller_utf8(); }
-    if !relative || Path::new(value).is_absolute() { return Ok(Some(value.to_owned())); }
+    if !force && caller.is_some() {
+        return caller_utf8();
+    }
+    if !relative || Path::new(value).is_absolute() {
+        return Ok(Some(value.to_owned()));
+    }
 
     // Cargo resolves relative env values against the origin of the value leaf,
     // not the origin of the merged table or the build script's directory.
     let output = query()
         .args(["env.RUSTC_BOOTSTRAP.value", "--show-origin"])
-        .output().await.context("reading Cargo bootstrap value origin")?;
-    ensure!(output.status.success(), "Cargo bootstrap origin query failed: {}", output.status);
-    let origin_text = std::str::from_utf8(&output.stdout).context("Cargo bootstrap origin is not UTF-8")?;
-    let assignment = origin_text.strip_prefix("env.RUSTC_BOOTSTRAP.value = ")
+        .output()
+        .await
+        .context("reading Cargo bootstrap value origin")?;
+    ensure!(
+        output.status.success(),
+        "Cargo bootstrap origin query failed: {}",
+        output.status
+    );
+    let origin_text =
+        std::str::from_utf8(&output.stdout).context("Cargo bootstrap origin is not UTF-8")?;
+    let assignment = origin_text
+        .strip_prefix("env.RUSTC_BOOTSTRAP.value = ")
         .context("unexpected Cargo bootstrap origin output")?;
     // Find the comment delimiter outside the TOML string rather than splitting
     // on a delimiter that may itself occur in the string or origin path.
@@ -439,10 +500,16 @@ pub(crate) async fn build_script_bootstrap(
     let mut escaped = false;
     let mut origin = None;
     for (idx, ch) in assignment.char_indices() {
-        if escaped { escaped = false; continue; }
+        if escaped {
+            escaped = false;
+            continue;
+        }
         if let Some(q) = quote {
-            if ch == '\\' && q == '"' { escaped = true; }
-            else if ch == q { quote = None; }
+            if ch == '\\' && q == '"' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
         } else if ch == '"' || ch == '\'' {
             quote = Some(ch);
         } else if ch == '#' {
@@ -450,17 +517,25 @@ pub(crate) async fn build_script_bootstrap(
             break;
         }
     }
-    let origin = origin.context("missing Cargo bootstrap value origin")?
+    let origin = origin
+        .context("missing Cargo bootstrap value origin")?
         .trim_end_matches(['\r', '\n']);
-    let root = if origin == "--config cli option" || origin == "default" || origin.starts_with("environment variable ") {
+    let root = if origin == "--config cli option"
+        || origin == "default"
+        || origin.starts_with("environment variable ")
+    {
         fs::canonicalize(manifest_dir).context("resolving Cargo working directory")?
     } else {
-        Path::new(origin).parent().and_then(Path::parent)
-            .context("invalid Cargo bootstrap config origin")?.to_path_buf()
+        Path::new(origin)
+            .parent()
+            .and_then(Path::parent)
+            .context("invalid Cargo bootstrap config origin")?
+            .to_path_buf()
     };
     let resolved = root.join(value);
-    Ok(Some(resolved.into_os_string().into_string()
-        .map_err(|_| anyhow::anyhow!("resolved RUSTC_BOOTSTRAP is not UTF-8"))?))
+    Ok(Some(resolved.into_os_string().into_string().map_err(
+        |_| anyhow::anyhow!("resolved RUSTC_BOOTSTRAP is not UTF-8"),
+    )?))
 }
 
 pub(super) async fn run_cargo_unit_graph(
@@ -771,7 +846,10 @@ pub(super) async fn execute_configured_plan(
     graph: SerializedUnitGraph,
     host: &str,
 ) -> Result<()> {
-    ensure!(graph.version == 1 && !graph.roots.is_empty(), "invalid configured Cargo unit graph");
+    ensure!(
+        graph.version == 1 && !graph.roots.is_empty(),
+        "invalid configured Cargo unit graph"
+    );
     print_plan_report(&graph, host)?;
 
     if request.emit_source_graph.is_some() || request.compile_with.is_some() {
@@ -796,7 +874,15 @@ pub(super) async fn execute_configured_plan(
         } else {
             graph.roots.clone()
         };
-        let bootstrap = build_script_bootstrap(cargo_bin, manifest_dir, config, envs, &request.cargo_build_args, request.isolated).await?;
+        let bootstrap = build_script_bootstrap(
+            cargo_bin,
+            manifest_dir,
+            config,
+            envs,
+            &request.cargo_build_args,
+            request.isolated,
+        )
+        .await?;
         let codegen = TargetCodegen {
             build_script_bootstrap: Some(bootstrap.as_deref()),
             target_cpu: request.target_cpu.as_deref(),
@@ -840,9 +926,15 @@ pub(super) async fn execute_configured_plan(
 }
 
 pub(super) async fn discover_host_triple(cargo_bin: &str) -> Result<String> {
-    let output = crate::publish_verify::isolated_command(cargo_bin).arg("-Vv").output().await?;
+    let output = crate::publish_verify::isolated_command(cargo_bin)
+        .arg("-Vv")
+        .output()
+        .await?;
     if output.status.success() {
-        if let Some(host) = std::str::from_utf8(&output.stdout)?.lines().find_map(|line| line.strip_prefix("host: ")) {
+        if let Some(host) = std::str::from_utf8(&output.stdout)?
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+        {
             return Ok(host.trim().to_owned());
         }
     }
@@ -1220,6 +1312,7 @@ struct EmittedGraph {
 
 /// Per-plan codegen additions applied to `role == "target"` units only.
 #[derive(Default)]
+#[allow(clippy::option_option)]
 struct TargetCodegen<'a> {
     build_script_bootstrap: Option<Option<&'a str>>,
     target_cpu: Option<&'a str>,
@@ -1258,7 +1351,10 @@ fn apply_target_codegen(unit: &mut Value, codegen: &TargetCodegen<'_>, with_cfg:
         if let Some(flags) = unit["semantics"]["rustflags"].as_array_mut() {
             flags.extend(codegen.rustflags.iter().map(|flag| json!(flag)));
         }
-        let pkg = unit["identity"]["package_name"].as_str().unwrap_or("").to_string();
+        let pkg = unit["identity"]["package_name"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
         for (p, c) in codegen.unit_cfg {
             if *p == pkg {
                 if let Some(cfg) = unit["identity"]["cfg"].as_array_mut() {
@@ -1345,7 +1441,7 @@ pub(super) fn emit_source_graphs_from_json(
 }
 
 /// Backend cfgs that keep `RustCrypto` and `dalek` crates on their portable code paths when
-/// compiled against bootstrap language roots. Their aarch64 and x86_64 SIMD backends import
+/// compiled against bootstrap language roots. Their `aarch64` and `x86_64` SIMD backends import
 /// NEON/AES/SHA2 and AVX2/AVX512 intrinsics that bootstrap `core::arch` does not provide.
 /// The cfg names and values are the ones each crate documents for forcing its software backend.
 fn bootstrap_portable_backend_cfg(package_name: &str, triple: &str) -> Vec<String> {
@@ -1731,18 +1827,28 @@ fn emit_source_graphs(
                             (package == "rustc-std-workspace-core").then(|| name.replace('-', "_"))
                         })
                     });
-                let libc_manifest = libc_lib.parent().and_then(Path::parent)
-                    .context("libc source lacks a package directory")?.join("Cargo.toml");
+                let libc_manifest = libc_lib
+                    .parent()
+                    .and_then(Path::parent)
+                    .context("libc source lacks a package directory")?
+                    .join("Cargo.toml");
                 let libc_manifest_text = fs::read_to_string(&libc_manifest)
                     .with_context(|| format!("read {}", libc_manifest.display()))?;
                 let libc_manifest: toml::Value = toml::from_str(&libc_manifest_text)?;
-                let libc_core = libc_manifest.get("dependencies").and_then(toml::Value::as_table)
-                    .and_then(|deps| deps.iter().find(|(name, spec)| {
-                        spec.get("package").and_then(toml::Value::as_str)
-                            .unwrap_or(name.as_str()) == "rustc-std-workspace-core"
-                    }))
+                let libc_core = libc_manifest
+                    .get("dependencies")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|deps| {
+                        deps.iter().find(|(name, spec)| {
+                            spec.get("package")
+                                .and_then(toml::Value::as_str)
+                                .unwrap_or(name.as_str())
+                                == "rustc-std-workspace-core"
+                        })
+                    })
                     .context("libc manifest lacks rustc-std-workspace-core dependency")?
-                    .0.replace('-', "_");
+                    .0
+                    .replace('-', "_");
                 units_json.push(make_sysroot_unit(
                     "sysroot-std",
                     "std",
@@ -1885,7 +1991,11 @@ fn emit_source_graphs(
                     ("sysroot-std", "std_detect", "sysroot-std-detect"),
                     ("sysroot-std", "unwind", "sysroot-unwind"),
                     ("sysroot-std", "panic_abort", "sysroot-panic-abort"),
-                    ("sysroot-libc", libc_core.as_str(), "sysroot-rustc-std-workspace-core"),
+                    (
+                        "sysroot-libc",
+                        libc_core.as_str(),
+                        "sysroot-rustc-std-workspace-core",
+                    ),
                     (
                         "sysroot-hashbrown",
                         "core",
@@ -1915,7 +2025,10 @@ fn emit_source_graphs(
                 let windows = root_triple.split('-').any(|part| part == "windows");
                 for (from, enabled) in [
                     ("sysroot-std-detect", !windows),
-                    ("sysroot-unwind", !(windows && root_triple.ends_with("msvc"))),
+                    (
+                        "sysroot-unwind",
+                        !(windows && root_triple.ends_with("msvc")),
+                    ),
                 ] {
                     if enabled {
                         edges_json.push(json!({
@@ -2191,6 +2304,7 @@ fn install_linked_image(src: &Path, dest: &Path, root_key: &str) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 async fn compile_emitted_graphs(
     compiler_client: &Path,
     socket: &Path,
@@ -2216,7 +2330,11 @@ async fn compile_emitted_graphs(
             )
         })?;
         let started = Instant::now();
-        let mut command = if request.isolated { crate::publish_verify::isolated_command(compiler_client) } else { tokio::process::Command::new(compiler_client) };
+        let mut command = if request.isolated {
+            crate::publish_verify::isolated_command(compiler_client)
+        } else {
+            tokio::process::Command::new(compiler_client)
+        };
         command.arg("--socket").arg(socket).arg("compile");
         if let Some(level) = request.opt_level.as_deref() {
             command.arg(format!("-{level}"));
@@ -2295,7 +2413,9 @@ async fn compile_emitted_graphs(
                 let bin_dest = out_dir.join(&item.target_name);
                 install_linked_image(&image_path, &bin_dest, root_key)?;
             }
-        } else if item.expects_linked_image && (request.isolated || item.target_triple.ends_with("-uefi")) {
+        } else if item.expects_linked_image
+            && (request.isolated || item.target_triple.ends_with("-uefi"))
+        {
             failures.push(format!("{root_key} (missing linked executable image)"));
         }
     }
@@ -2420,7 +2540,7 @@ mod tests {
         let mut graph = serde_json::from_value(fixture.clone()).unwrap();
         let args = ["--bins".to_owned()];
         let (selection, forwarded) = BinarySelection::parse(&args).unwrap();
-        assert!(forwarded.is_empty());
+        assert_eq!(forwarded, Vec::<String>::new());
         selection.apply(&mut graph).unwrap();
         assert_eq!(graph.roots, [0, 2, 3]);
 
@@ -2677,7 +2797,11 @@ mod tests {
         assert_eq!(app["identity"]["cfg"], json!(["eko_cpu=\"graviton4\""]));
         assert_eq!(
             app["semantics"]["rustflags"],
-            json!(["-Cpanic=abort", "-Ctarget-cpu=graviton4", "-Clink-arg=--image-base=0x400000"])
+            json!([
+                "-Cpanic=abort",
+                "-Ctarget-cpu=graviton4",
+                "-Clink-arg=--image-base=0x400000"
+            ])
         );
         assert!(
             app["semantics"]["rustflags"]

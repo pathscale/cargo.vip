@@ -18,6 +18,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -306,9 +307,13 @@ fn rules(
         && args.first().is_some_and(|arg| arg == "-")
         && prints
         && crate_name == "___"
-        && !args
-            .iter()
-            .any(|arg| arg.starts_with("--emit") || arg == "--extern" || arg.ends_with(".rs"));
+        && !args.iter().any(|arg| {
+            arg.starts_with("--emit")
+                || arg == "--extern"
+                || Path::new(arg)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+        });
     if host_probe {
         return Ok(Unit::Unchanged);
     }
@@ -686,6 +691,10 @@ impl Cargo<'_> {
 
     /// `<target-dir>`: the `--target-dir` the request names, else what cargo reports.
     async fn target_dir(&self, cargo_args: &[String]) -> Result<PathBuf> {
+        #[derive(Deserialize)]
+        struct Metadata {
+            target_directory: PathBuf,
+        }
         if let Some(dir) = flag_value(cargo_args, "--target-dir") {
             return Ok(PathBuf::from(dir));
         }
@@ -711,10 +720,6 @@ impl Cargo<'_> {
             exit_text(output.status),
             String::from_utf8_lossy(&output.stderr).trim()
         );
-        #[derive(Deserialize)]
-        struct Metadata {
-            target_directory: PathBuf,
-        }
         let metadata: Metadata =
             serde_json::from_slice(&output.stdout).context("parsing `cargo metadata` JSON")?;
         Ok(metadata.target_directory)
@@ -788,10 +793,11 @@ async fn language_features(roots: &Path, logs: &Path) -> Result<Vec<LanguageFeat
             .await
             .with_context(|| format!("running `{rustc}` on {}", file.display()))?;
         let accepted = output.status.success();
-        report.push_str(&format!(
-            "{name}: {}\n",
+        let _ = writeln!(
+            report,
+            "{name}: {}",
             if accepted { "accepted" } else { "not accepted" }
-        ));
+        );
         if !accepted {
             report.push_str(&String::from_utf8_lossy(&output.stderr));
         }
@@ -1180,9 +1186,19 @@ fn pin_language_rlibs(messages: &str, language: &mut [LanguageCrate]) -> Result<
         };
         let rlib = files
             .iter()
-            .filter(|file| file.ends_with(".rlib"))
+            .filter(|file| {
+                Path::new(file)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib"))
+            })
             .find(|file| in_deps(file))
-            .or_else(|| files.iter().find(|file| file.ends_with(".rlib")));
+            .or_else(|| {
+                files.iter().find(|file| {
+                    Path::new(file)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib"))
+                })
+            });
         if let Some(rlib) = rlib {
             crate_.rlib = Some(PathBuf::from(*rlib));
         }
@@ -1355,7 +1371,7 @@ impl Tally {
 
     fn top(&self, count: usize) -> String {
         let mut rows: Vec<&(String, usize)> = self.rows.iter().collect();
-        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        rows.sort_by_key(|a| std::cmp::Reverse(a.1));
         rows.iter()
             .take(count)
             .map(|(key, value)| format!("{value}\t{key}"))

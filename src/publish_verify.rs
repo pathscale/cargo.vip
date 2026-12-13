@@ -17,9 +17,8 @@ pub(super) async fn verify(
     let socket = std::env::var_os("EKOD_SOCKET")
         .map(PathBuf::from)
         .context("EKOD_SOCKET is required for private publish verification")?;
-    let compiler = std::env::var_os("EKORS_BIN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("ekors"));
+    let compiler =
+        std::env::var_os("EKORS_BIN").map_or_else(|| PathBuf::from("ekors"), PathBuf::from);
     let temp = TempDir::new().context("creating private publish verification directory")?;
     let root = unpack(bytes, temp.path(), package_root)?;
     let graph_dir = temp.path().join("source-graphs");
@@ -81,7 +80,11 @@ pub(super) async fn verify(
 
 /// `cargo publish` verifies inside the workspace, so build scripts see the workspace's
 /// `env.RUSTC_BOOTSTRAP` crate list. The unpacked copy sits outside it; carry the list over.
-async fn bootstrap_config(planner: &str, request: &Request, config: &[String]) -> Result<Vec<String>> {
+async fn bootstrap_config(
+    planner: &str,
+    request: &Request,
+    config: &[String],
+) -> Result<Vec<String>> {
     let mut config = config.to_vec();
     let manifest_dir = request
         .manifest_path
