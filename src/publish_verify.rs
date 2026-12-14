@@ -14,9 +14,12 @@ pub(super) async fn verify(
     package_root: &str,
     config: &[String],
 ) -> Result<()> {
-    let socket = std::env::var_os("EKOD_SOCKET")
-        .map(PathBuf::from)
-        .context("EKOD_SOCKET is required for private publish verification")?;
+    // Publishing behaves like `cargo publish`: package and upload. The ekod
+    // compile check is opt-in, run only when a resident ekod is named.
+    let Some(socket) = std::env::var_os("EKOD_SOCKET").map(PathBuf::from) else {
+        tracing::debug!("EKOD_SOCKET unset: skipping ekod publish verification");
+        return Ok(());
+    };
     let compiler =
         std::env::var_os("EKORS_BIN").map_or_else(|| PathBuf::from("ekors"), PathBuf::from);
     let temp = TempDir::new().context("creating private publish verification directory")?;
