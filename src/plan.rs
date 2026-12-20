@@ -1478,6 +1478,8 @@ fn emit_source_graphs(
     let mut sorted_roots: Vec<usize> = roots.to_vec();
     sorted_roots.sort_by_key(|&idx| unit_key(idx));
 
+    let sticky_fan_in = sticky_reverse_fan_in(graph);
+    let sticky_env = sticky_crates_from_env();
     let mut emitted = Vec::new();
     for root_idx in sorted_roots {
         let root_unit = graph
@@ -1567,6 +1569,9 @@ fn emit_source_graphs(
                     unit_key(previous),
                     key
                 );
+            }
+            if is_sticky_candidate(unit, &pkg.name, sticky_fan_in[unit_idx], &sticky_env) {
+                projected["sticky"] = json!(true);
             }
             units_json.push(projected);
 
@@ -2811,4 +2816,47 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&tmp);
     }
+}
+
+const STICKY_FOUNDATION_CRATES: &[&str] = &[
+    "core", "alloc", "std", "compiler_builtins", "libm_rs", "eko", "ekostd", "libc",
+    "hashbrown", "rustc_demangle", "unwind", "panic_abort", "cfg_if", "std_detect",
+];
+const STICKY_MIN_FAN_IN: usize = 3;
+
+/// Distinct dependent units per unit across the whole workspace graph.
+fn sticky_reverse_fan_in(graph: &SerializedUnitGraph) -> Vec<usize> {
+    let mut parents: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); graph.units.len()];
+    for (idx, unit) in graph.units.iter().enumerate() {
+        for dep in &unit.dependencies {
+            if let Some(set) = parents.get_mut(dep.index) {
+                set.insert(idx);
+            }
+        }
+    }
+    parents.iter().map(BTreeSet::len).collect()
+}
+
+fn sticky_crates_from_env() -> BTreeSet<String> {
+    std::env::var("VIP_STICKY_CRATES")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Tells `ekod` which upstream library units to keep warm across incremental builds.
+/// Emitted as the optional `"sticky": true` unit field of `eko.source-graph/1`.
+fn is_sticky_candidate(
+    unit: &SerializedUnit,
+    package: &str,
+    fan_in: usize,
+    forced: &BTreeSet<String>,
+) -> bool {
+    target_kind_str(&unit.target) == "library"
+        && (STICKY_FOUNDATION_CRATES.contains(&package)
+            || forced.contains(package)
+            || fan_in >= STICKY_MIN_FAN_IN)
 }
