@@ -1308,6 +1308,8 @@ struct EmittedGraph {
     target_name: String,
     target_triple: String,
     expects_linked_image: bool,
+    is_host_tool: bool,
+    profile_opt_level: String,
 }
 
 /// Per-plan codegen additions applied to `role == "target"` units only.
@@ -2138,12 +2140,15 @@ fn emit_source_graphs(
             .with_context(|| format!("writing source-graph {}", graph_path.display()))?;
         println!("SOURCE-GRAPH root={root_key} path={}", graph_path.display());
         let (_, root_triple) = unit_role_and_triple(root_unit, host);
+        let root_kind = target_kind_str(&root_unit.target);
         emitted.push(EmittedGraph {
             root_key,
             graph_path,
             target_name: root_unit.target.name.clone(),
             target_triple: root_triple,
-            expects_linked_image: target_kind_str(&root_unit.target) == "binary",
+            expects_linked_image: root_kind == "binary",
+            is_host_tool: matches!(root_kind, "proc-macro" | "build-script"),
+            profile_opt_level: root_unit.profile.opt_level.clone(),
         });
     }
     Ok(emitted)
@@ -2341,7 +2346,9 @@ async fn compile_emitted_graphs(
             tokio::process::Command::new(compiler_client)
         };
         command.arg("--socket").arg(socket).arg("compile");
-        if let Some(level) = request.opt_level.as_deref() {
+        if item.is_host_tool && item.profile_opt_level == "0" {
+            command.arg("-O0");
+        } else if let Some(level) = request.opt_level.as_deref() {
             command.arg(format!("-{level}"));
         }
         for rule in &request.filter {
