@@ -2135,7 +2135,8 @@ fn emit_source_graphs(
         }
         let safe_name = root_key.replace(['/', ':', '@'], "_");
         let graph_path = out_dir.join(format!("{safe_name}.source-graph.json"));
-        let body = serde_json::to_string_pretty(&source_graph)? + "\n";
+        let mut body = serde_json::to_vec(&source_graph)?;
+        body.push(b'\n');
         fs::write(&graph_path, body)
             .with_context(|| format!("writing source-graph {}", graph_path.display()))?;
         println!("SOURCE-GRAPH root={root_key} path={}", graph_path.display());
