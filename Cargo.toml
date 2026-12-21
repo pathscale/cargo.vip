@@ -1,6 +1,6 @@
 [package]
 name = "cargo-vip"
-version = "0.2.13"
+version = "0.2.14"
 include = ["Cargo.toml", "README.md", "LICENSE-APACHE", "LICENSE-MIT", "src/**"]
 publish = ["crates-io"]
 edition = "2024"
