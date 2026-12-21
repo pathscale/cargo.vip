@@ -25,6 +25,8 @@ pub(super) struct PlanRequest {
     pub(super) filter: Vec<String>,
     pub(super) timing: bool,
     pub(super) target_cpu: Option<String>,
+    /// `--enzo-device <dev>`: forwarded to the compiler as `--enzo-device=<dev>`.
+    pub(super) enzo_device: Option<String>,
     pub(super) rustflags: Vec<String>,
     pub(super) no_target_cpu_flag: bool,
     /// `--unit-cfg <package>=<cfg>`: extra cfg on that package's target units (e.g. enzo).
@@ -116,6 +118,9 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
             "--target-cpu" => {
                 request.target_cpu = Some(canonical_target_cpu(&next_value(&mut iter, arg)?)?);
             }
+            "--enzo-device" => {
+                request.enzo_device = Some(validate_enzo_device(&next_value(&mut iter, arg)?)?);
+            }
             "--rustflag" => {
                 request.rustflags.push(next_value(&mut iter, arg)?);
             }
@@ -150,6 +155,8 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
                     request.filter.push(value.to_owned());
                 } else if let Some(value) = other.strip_prefix("--target-cpu=") {
                     request.target_cpu = Some(canonical_target_cpu(value)?);
+                } else if let Some(value) = other.strip_prefix("--enzo-device=") {
+                    request.enzo_device = Some(validate_enzo_device(value)?);
                 } else if let Some(value) = other.strip_prefix("--rustflag=") {
                     ensure!(!value.is_empty(), "--rustflag needs a flag");
                     request.rustflags.push(value.to_owned());
@@ -179,6 +186,14 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
         );
     }
     Ok(request)
+}
+
+fn validate_enzo_device(value: &str) -> Result<String> {
+    ensure!(
+        matches!(value, "apple-gpu" | "trn2" | "gaudi2" | "none"),
+        "--enzo-device expects apple-gpu, trn2, gaudi2 or none, got {value:?}"
+    );
+    Ok(value.to_owned())
 }
 
 fn plan_config_value(value: &str) -> Result<String> {
@@ -2391,6 +2406,9 @@ async fn compile_emitted_graphs(
         }
         if request.timing {
             command.arg("--timing");
+        }
+        if let Some(device) = request.enzo_device.as_deref() {
+            command.arg(format!("--enzo-device={device}"));
         }
         command
             .arg("--function-objects")
