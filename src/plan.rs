@@ -3,8 +3,10 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Instant;
 
 /// Options extracted from `cargo vip plan ...` before forwarding Cargo flags to
@@ -2222,11 +2224,23 @@ fn parse_pack_object_location(cell: &str) -> Result<(&Path, u64, u64)> {
     Ok((pack_path, byte_offset, byte_len))
 }
 
-fn reported_function_objects(stdout: &[u8]) -> Result<usize> {
-    let text = std::str::from_utf8(stdout).context("compiler stdout is not valid UTF-8")?;
-    let lines = text.lines().collect::<Vec<_>>();
-    for (index, line) in lines.iter().enumerate() {
-        let Some(header) = line.strip_prefix("function_objects[") else {
+fn reported_function_objects(stdout_path: &Path) -> Result<usize> {
+    let file = File::open(stdout_path)
+        .with_context(|| format!("opening compile receipt {}", stdout_path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let bytes = reader
+            .read_line(&mut line)
+            .context("compiler stdout is not valid UTF-8")?;
+        if bytes == 0 {
+            break;
+        }
+        let Some(header) = line
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix("function_objects[")
+        else {
             continue;
         };
         let (count_raw, fields) = header
@@ -2238,22 +2252,29 @@ fn reported_function_objects(stdout: &[u8]) -> Result<usize> {
         ensure!(count <= 1_000_000, "function_objects count bound exceeded");
         let fields = fields
             .strip_suffix("}:")
-            .context("malformed function_objects columns")?
-            .split(',')
-            .collect::<Vec<_>>();
-        let path_col = fields
-            .iter()
-            .position(|field| *field == "path")
-            .context("function_objects table has no path column")?;
-        for offset in 1..=count {
-            let row = lines
-                .get(index + offset)
-                .context("truncated function_objects table")?
+            .context("malformed function_objects columns")?;
+        let mut field_count = 0usize;
+        let mut path_col = None;
+        for (idx, field) in fields.split(',').enumerate() {
+            field_count += 1;
+            if field == "path" && path_col.is_none() {
+                path_col = Some(idx);
+            }
+        }
+        let path_col = path_col.context("function_objects table has no path column")?;
+        for _ in 0..count {
+            line.clear();
+            let row_bytes = reader
+                .read_line(&mut line)
+                .context("compiler stdout is not valid UTF-8")?;
+            ensure!(row_bytes > 0, "truncated function_objects table");
+            let row = line
+                .trim_end_matches(['\r', '\n'])
                 .strip_prefix("  ")
                 .context("invalid function_objects row")?;
             let values = toon_cells(row)?;
             ensure!(
-                values.len() == fields.len(),
+                values.len() == field_count,
                 "invalid function_objects row width"
             );
             parse_pack_object_location(&values[path_col])?;
@@ -2263,13 +2284,26 @@ fn reported_function_objects(stdout: &[u8]) -> Result<usize> {
     bail!("missing function_objects table in compiler receipt")
 }
 
-fn find_published_source_image(obj_dir: &Path, stdout: &[u8]) -> Option<PathBuf> {
-    if let Ok(text) = std::str::from_utf8(stdout) {
-        for line in text.lines() {
-            if let Some(raw_path) = line.strip_prefix("source_graph_image: ") {
-                let path = PathBuf::from(raw_path.trim());
-                if path.is_file() {
-                    return Some(path);
+fn find_published_source_image(obj_dir: &Path, stdout_path: &Path) -> Option<PathBuf> {
+    if let Ok(file) = File::open(stdout_path) {
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if let Ok(line) = std::str::from_utf8(&buf) {
+                        if let Some(raw_path) = line
+                            .trim_end_matches(['\r', '\n'])
+                            .strip_prefix("source_graph_image: ")
+                        {
+                            let path = PathBuf::from(raw_path.trim());
+                            if path.is_file() {
+                                return Some(path);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2363,22 +2397,25 @@ async fn compile_emitted_graphs(
             .arg(format!("--source-graph={}", graph_path.display()))
             .arg("--target")
             .arg(format!("dir={}", obj_dir.display()));
-        let output = command
-            .output()
+        let stdout_path = out_dir.join(format!("{safe_name}.stdout.log"));
+        let stderr_path = out_dir.join(format!("{safe_name}.stderr.log"));
+        let stdout_file = File::create(&stdout_path)
+            .with_context(|| format!("creating compile receipt {}", stdout_path.display()))?;
+        let stderr_file = File::create(&stderr_path)
+            .with_context(|| format!("creating compile diagnostics {}", stderr_path.display()))?;
+        command
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file));
+        let status_val = command
+            .status()
             .await
             .with_context(|| format!("invoking {} for {root_key}", compiler_client.display()))?;
         let elapsed = started.elapsed().as_secs();
-        let status = match output.status.code() {
+        let status = match status_val.code() {
             Some(code) => format!("exit-{code}"),
             None => "signal".to_owned(),
         };
-        let stdout_path = out_dir.join(format!("{safe_name}.stdout.log"));
-        let stderr_path = out_dir.join(format!("{safe_name}.stderr.log"));
-        fs::write(&stdout_path, &output.stdout)
-            .with_context(|| format!("writing compile receipt {}", stdout_path.display()))?;
-        fs::write(&stderr_path, &output.stderr)
-            .with_context(|| format!("writing compile diagnostics {}", stderr_path.display()))?;
-        let (objects, receipt_err) = match reported_function_objects(&output.stdout) {
+        let (objects, receipt_err) = match reported_function_objects(&stdout_path) {
             Ok(count) => (count, None),
             Err(err) => (0, Some(err)),
         };
@@ -2387,11 +2424,11 @@ async fn compile_emitted_graphs(
             stdout_path.display(),
             stderr_path.display(),
         ));
-        if !output.status.success() {
+        if !status_val.success() {
             // The logs live in out_dir, which a publish verification deletes on exit,
             // so the refusal has to travel in the error itself.
-            let diagnostic = first_diagnostic(&output.stderr)
-                .or_else(|| first_diagnostic(&output.stdout))
+            let diagnostic = first_diagnostic_from_file(&stderr_path)
+                .or_else(|| first_diagnostic_from_file(&stdout_path))
                 .unwrap_or_else(|| "no compiler output".to_owned());
             failures.push(format!(
                 "{root_key} {} ({status}): {diagnostic}",
@@ -2399,7 +2436,7 @@ async fn compile_emitted_graphs(
             ));
         } else if let Some(err) = receipt_err {
             failures.push(format!("{root_key} ({err})"));
-        } else if let Some(image_path) = find_published_source_image(&obj_dir, &output.stdout) {
+        } else if let Some(image_path) = find_published_source_image(&obj_dir, &stdout_path) {
             if item.target_triple.ends_with("-uefi") {
                 let efi_name = if Path::new(&item.target_name)
                     .extension()
@@ -2458,6 +2495,41 @@ fn first_diagnostic(output: &[u8]) -> Option<String> {
         .filter(|line| !line.is_empty())
         .take(MAX_LINES)
         .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut joined = lines.join(" | ");
+    if joined.len() > MAX_CHARS {
+        let cut = (0..=MAX_CHARS)
+            .rev()
+            .find(|&i| joined.is_char_boundary(i))
+            .unwrap_or(0);
+        joined.truncate(cut);
+        joined.push_str("...");
+    }
+    Some(joined)
+}
+
+fn first_diagnostic_from_file(path: &Path) -> Option<String> {
+    const MAX_LINES: usize = 3;
+    const MAX_CHARS: usize = 2000;
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut lines: Vec<String> = Vec::with_capacity(MAX_LINES);
+    while lines.len() < MAX_LINES {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&buf);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
     if lines.is_empty() {
         return None;
     }
