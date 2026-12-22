@@ -1850,6 +1850,7 @@ fn apply_target_codegen(unit: &mut Value, codegen: &TargetCodegen<'_>, with_cfg:
         }
         if !is_solana
             && with_cfg
+            && codegen.unit_cfg.is_empty()
             && codegen.enzo_device.is_some_and(|dev| dev != "none")
         {
             push_unit_cfg(unit, "enzo");
