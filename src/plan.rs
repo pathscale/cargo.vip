@@ -160,6 +160,11 @@ pub(super) fn parse_plan_request(rest: &[String]) -> Result<PlanRequest> {
                 } else if let Some(value) = other.strip_prefix("--rustflag=") {
                     ensure!(!value.is_empty(), "--rustflag needs a flag");
                     request.rustflags.push(value.to_owned());
+                } else if let Some(value) = other.strip_prefix("--unit-cfg=") {
+                    let (pkg, cfg) = value.split_once('=').ok_or_else(|| {
+                        anyhow::anyhow!("--unit-cfg expects <package>=<cfg>, got {value}")
+                    })?;
+                    request.unit_cfg.push((pkg.to_string(), cfg.to_string()));
                 } else if let Some(value) = other.strip_prefix("--config=") {
                     cargo_config.push(plan_config_value(value)?);
                 } else {
@@ -399,9 +404,416 @@ fn spec_target_rustflags(envs: &[(String, String)]) -> String {
     flags.join("\x1f")
 }
 
+/// Target and build `rustflags` extracted from Cargo's merged configuration
+/// (`.cargo/config.toml`, `$CARGO_HOME/config.toml`, `--config`, and `CARGO_*` env vars).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct CargoConfigRustflags {
+    build: Vec<String>,
+    targets: Vec<(String, Vec<String>)>,
+}
+
+impl CargoConfigRustflags {
+    fn from_merged_config(merged: &Value) -> Self {
+        let build = merged
+            .get("build")
+            .and_then(|table| table.get("rustflags"))
+            .map(parse_config_rustflags_value)
+            .unwrap_or_default();
+        let mut targets = Vec::new();
+        if let Some(map) = merged.get("target").and_then(Value::as_object) {
+            let mut entries: Vec<(&str, Vec<String>)> = map
+                .iter()
+                .filter_map(|(key, table)| {
+                    let flags = parse_config_rustflags_value(table.get("rustflags")?);
+                    (!flags.is_empty()).then_some((key.as_str(), flags))
+                })
+                .collect();
+            entries.sort_by_key(|(key, _)| *key);
+            targets = entries
+                .into_iter()
+                .map(|(key, flags)| (key.to_owned(), flags))
+                .collect();
+        }
+        Self { build, targets }
+    }
+
+    fn flags_for_triple(
+        &self,
+        triple: &str,
+        with_cfg: bool,
+        out_cfgs: &mut Vec<String>,
+    ) -> Vec<String> {
+        let mut raw = Vec::new();
+        for (key, flags) in &self.targets {
+            if target_config_key_matches(key, triple) {
+                raw.extend(flags.iter().cloned());
+            }
+        }
+        if raw.is_empty() {
+            raw.extend(self.build.iter().cloned());
+        } else {
+            // Preserve any `--cfg` flags from `[build] rustflags` alongside matching
+            // `[target.<...>] rustflags` so target-specific tables (such as
+            // `[target.'cfg(target_os = "macos")']`) never drop `--cfg enzo`.
+            for spec in collect_cfg_specs_from_flags(&self.build) {
+                if !raw_flags_has_cfg(&raw, &spec) {
+                    raw.push(format!("--cfg={spec}"));
+                }
+            }
+        }
+        filter_supported_config_rustflags(&raw, with_cfg, out_cfgs)
+    }
+}
+
+fn parse_config_rustflags_value(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Value::String(text) => text.split_whitespace().map(str::to_owned).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn collect_cfg_specs_from_flags(flags: &[String]) -> Vec<String> {
+    let mut specs = Vec::new();
+    let mut i = 0;
+    while i < flags.len() {
+        if flags[i] == "--cfg" {
+            if let Some(val) = flags.get(i + 1) {
+                specs.push(val.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = flags[i].strip_prefix("--cfg=") {
+            if !val.is_empty() {
+                specs.push(val.to_owned());
+            }
+        }
+        i += 1;
+    }
+    specs
+}
+
+fn raw_flags_has_cfg(flags: &[String], target_cfg: &str) -> bool {
+    let mut i = 0;
+    while i < flags.len() {
+        if flags[i] == "--cfg" {
+            if flags.get(i + 1).is_some_and(|v| v == target_cfg) {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if flags[i].strip_prefix("--cfg=") == Some(target_cfg) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_supported_config_codegen_opt(spec: &str) -> bool {
+    let key = spec.trim_start().split_once('=').map_or(spec.trim_start(), |(k, _)| k);
+    matches!(
+        key,
+        "target-cpu"
+            | "target-feature"
+            | "debug-assertions"
+            | "overflow-checks"
+            | "opt-level"
+            | "rpath"
+            | "metadata"
+            | "extra-filename"
+            | "link-arg"
+            | "link-args"
+            | "link-dead-code"
+            | "force-unwind-tables"
+            | "codegen-units"
+            | "strip"
+            | "split-debuginfo"
+            | "debuginfo"
+            | "embed-bitcode"
+            | "lto"
+            | "linker"
+            | "linker-flavor"
+            | "code-model"
+            | "relocation-model"
+            | "llvm-args"
+            | "prefer-dynamic"
+            | "incremental"
+            | "force-frame-pointers"
+            | "symbol-mangling-version"
+    )
+}
+
+/// Filter `.cargo/config.toml` rustflags to those accepted by EKO source-graph semantics,
+/// skipping stage0-only or rustc-only flags (such as `--sysroot /dev/null`, `--check-cfg`,
+/// `-W`/`-D`/`-A`/`-F`, `-Z`, `-Cpanic=...`) without leaving dangling operands.
+fn filter_supported_config_rustflags(
+    flags: &[String],
+    with_cfg: bool,
+    out_cfgs: &mut Vec<String>,
+) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut i = 0;
+    while i < flags.len() {
+        let flag = flags[i].as_str();
+        if flag == "--cfg" {
+            if let Some(val) = flags.get(i + 1) {
+                if with_cfg {
+                    out_cfgs.push(val.clone());
+                    kept.push(format!("--cfg={val}"));
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+        } else if let Some(val) = flag.strip_prefix("--cfg=") {
+            if with_cfg && !val.is_empty() {
+                out_cfgs.push(val.to_owned());
+                kept.push(flag.to_owned());
+            }
+            i += 1;
+        } else if matches!(flag, "-C" | "--codegen") {
+            if let Some(opt) = flags.get(i + 1) {
+                if is_supported_config_codegen_opt(opt) {
+                    kept.push(format!("-C{opt}"));
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+        } else if let Some(opt) = flag
+            .strip_prefix("-C")
+            .or_else(|| flag.strip_prefix("--codegen="))
+        {
+            if is_supported_config_codegen_opt(opt) {
+                kept.push(format!("-C{opt}"));
+            }
+            i += 1;
+        } else if matches!(flag, "-L" | "-l" | "--target" | "--remap-path-prefix") {
+            if let Some(val) = flags.get(i + 1) {
+                kept.push(flag.to_owned());
+                kept.push(val.clone());
+                i += 2;
+                continue;
+            }
+            i += 1;
+        } else if flag.starts_with("-L")
+            || flag.starts_with("-l")
+            || flag.starts_with("--target=")
+            || flag.starts_with("--remap-path-prefix=")
+            || matches!(flag, "--test" | "-O" | "-g")
+        {
+            kept.push(flag.to_owned());
+            i += 1;
+        } else if matches!(
+            flag,
+            "--sysroot"
+                | "--check-cfg"
+                | "--cap-lints"
+                | "--extern"
+                | "--crate-type"
+                | "--crate-name"
+                | "--emit"
+                | "--out-dir"
+                | "--error-format"
+                | "--color"
+                | "--edition"
+                | "-W"
+                | "-A"
+                | "-D"
+                | "-F"
+                | "-Z"
+                | "-o"
+        ) {
+            i += if i + 1 < flags.len() { 2 } else { 1 };
+        } else {
+            i += 1;
+        }
+    }
+    kept
+}
+
+fn target_config_key_matches(key: &str, triple: &str) -> bool {
+    if key == triple {
+        return true;
+    }
+    let trimmed = key.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("cfg(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return cfg_expr_matches_triple(inner, triple);
+    }
+    false
+}
+
+struct TripleAttrs<'a> {
+    arch: &'a str,
+    vendor: &'a str,
+    os: &'a str,
+    env: &'a str,
+    family: Option<&'a str>,
+    pointer_width: &'a str,
+}
+
+impl<'a> TripleAttrs<'a> {
+    fn from_triple(triple: &'a str) -> Self {
+        let parts: Vec<&str> = triple.split('-').collect();
+        let raw_arch = parts.first().copied().unwrap_or("");
+        let (arch, pointer_width) = match raw_arch {
+            "aarch64" | "arm64" => ("aarch64", "64"),
+            "x86_64" | "x86_64h" => ("x86_64", "64"),
+            "i686" | "i586" | "i386" => ("x86", "32"),
+            "wasm32" => ("wasm32", "32"),
+            "wasm64" => ("wasm64", "64"),
+            "sbf" | "sbpf" => ("sbf", "64"),
+            other if other.starts_with("riscv64") => ("riscv64", "64"),
+            other if other.starts_with("riscv32") => ("riscv32", "32"),
+            other if other.starts_with("arm") || other.starts_with("thumb") => ("arm", "32"),
+            other => (other, if other.contains("64") { "64" } else { "32" }),
+        };
+        let vendor = parts.get(1).copied().unwrap_or("");
+        let raw_os = parts.get(2).copied().unwrap_or("");
+        let raw_env = parts.get(3).copied().unwrap_or("");
+        let (os, family) = match raw_os {
+            "darwin" => ("macos", Some("unix")),
+            "ios" => ("ios", Some("unix")),
+            "linux" => {
+                if raw_env == "android" || raw_env == "androideabi" {
+                    ("android", Some("unix"))
+                } else {
+                    ("linux", Some("unix"))
+                }
+            }
+            "freebsd" | "netbsd" | "openbsd" | "dragonfly" => (raw_os, Some("unix")),
+            "windows" => ("windows", Some("windows")),
+            "uefi" => ("uefi", None),
+            "solana" => ("solana", None),
+            "none" | "unknown" | "" => ("none", None),
+            other => (other, None),
+        };
+        let env = match raw_env {
+            "gnu" | "gnueabi" | "gnueabihf" => "gnu",
+            "musl" | "musleabi" | "musleabihf" => "musl",
+            "msvc" => "msvc",
+            "android" | "androideabi" => "",
+            other => other,
+        };
+        Self {
+            arch,
+            vendor,
+            os,
+            env,
+            family,
+            pointer_width,
+        }
+    }
+}
+
+fn split_cfg_args(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_quotes = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_quotes = true,
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let piece = input[start..idx].trim();
+                if !piece.is_empty() {
+                    out.push(piece);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn cfg_expr_matches_triple(expr: &str, triple: &str) -> bool {
+    let attrs = TripleAttrs::from_triple(triple);
+    eval_cfg_expr(expr.trim(), &attrs)
+}
+
+fn eval_cfg_expr(expr: &str, attrs: &TripleAttrs<'_>) -> bool {
+    if let Some(inner) = expr
+        .strip_prefix("all(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return split_cfg_args(inner)
+            .into_iter()
+            .all(|sub| eval_cfg_expr(sub, attrs));
+    }
+    if let Some(inner) = expr
+        .strip_prefix("any(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return split_cfg_args(inner)
+            .into_iter()
+            .any(|sub| eval_cfg_expr(sub, attrs));
+    }
+    if let Some(inner) = expr
+        .strip_prefix("not(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return !eval_cfg_expr(inner.trim(), attrs);
+    }
+    if let Some((key, raw_val)) = expr.split_once('=') {
+        let key = key.trim();
+        let val = raw_val
+            .trim()
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .unwrap_or(raw_val.trim());
+        return match key {
+            "target_os" => attrs.os == val,
+            "target_arch" => attrs.arch == val,
+            "target_vendor" => attrs.vendor == val,
+            "target_env" => attrs.env == val,
+            "target_family" => attrs.family == Some(val),
+            "target_pointer_width" => attrs.pointer_width == val,
+            _ => false,
+        };
+    }
+    match expr {
+        "unix" => attrs.family == Some("unix"),
+        "windows" => attrs.family == Some("windows"),
+        _ => false,
+    }
+}
+
+struct MergedCargoConfig {
+    build_script_bootstrap: Option<String>,
+    config_rustflags: CargoConfigRustflags,
+}
+
 /// Query Cargo's merged configuration without leaking the unit-graph-only bootstrap
 /// override into the environment that native build scripts will observe.
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn build_script_bootstrap(
     cargo_bin: &str,
     manifest_dir: &Path,
@@ -410,6 +822,27 @@ pub(crate) async fn build_script_bootstrap(
     cargo_build_args: &[String],
     isolated: bool,
 ) -> Result<Option<String>> {
+    Ok(query_merged_cargo_config(
+        cargo_bin,
+        manifest_dir,
+        config,
+        envs,
+        cargo_build_args,
+        isolated,
+    )
+    .await?
+    .build_script_bootstrap)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn query_merged_cargo_config(
+    cargo_bin: &str,
+    manifest_dir: &Path,
+    config: &[String],
+    envs: &[(String, String)],
+    cargo_build_args: &[String],
+    isolated: bool,
+) -> Result<MergedCargoConfig> {
     let mut config_args = config.to_vec();
     let mut args = cargo_build_args.iter();
     while let Some(arg) = args.next() {
@@ -453,6 +886,7 @@ pub(crate) async fn build_script_bootstrap(
     );
     let merged: Value =
         serde_json::from_slice(&output.stdout).context("parsing merged Cargo configuration")?;
+    let config_rustflags = CargoConfigRustflags::from_merged_config(&merged);
     let configured = merged.get("env").and_then(|env| env.get("RUSTC_BOOTSTRAP"));
     let caller = match envs.iter().rev().find(|(key, _)| key == "RUSTC_BOOTSTRAP") {
         Some((_, value)) => Some(std::ffi::OsString::from(value.as_str())),
@@ -469,90 +903,95 @@ pub(crate) async fn build_script_bootstrap(
             })
             .transpose()
     };
-    let Some(configured) = configured else {
-        return caller_utf8();
-    };
-    let (value, force, relative) = match configured {
-        Value::String(value) => (value.as_str(), false, false),
-        Value::Object(table) => (
-            table
-                .get("value")
-                .and_then(Value::as_str)
-                .context("env.RUSTC_BOOTSTRAP.value must be a string")?,
-            table.get("force").and_then(Value::as_bool).unwrap_or(false),
-            table
-                .get("relative")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        ),
-        _ => bail!("env.RUSTC_BOOTSTRAP must be a string or table"),
-    };
-    if !force && caller.is_some() {
-        return caller_utf8();
-    }
-    if !relative || Path::new(value).is_absolute() {
-        return Ok(Some(value.to_owned()));
-    }
-
-    // Cargo resolves relative env values against the origin of the value leaf,
-    // not the origin of the merged table or the build script's directory.
-    let output = query()
-        .args(["env.RUSTC_BOOTSTRAP.value", "--show-origin"])
-        .output()
-        .await
-        .context("reading Cargo bootstrap value origin")?;
-    ensure!(
-        output.status.success(),
-        "Cargo bootstrap origin query failed: {}",
-        output.status
-    );
-    let origin_text =
-        std::str::from_utf8(&output.stdout).context("Cargo bootstrap origin is not UTF-8")?;
-    let assignment = origin_text
-        .strip_prefix("env.RUSTC_BOOTSTRAP.value = ")
-        .context("unexpected Cargo bootstrap origin output")?;
-    // Find the comment delimiter outside the TOML string rather than splitting
-    // on a delimiter that may itself occur in the string or origin path.
-    let mut quote = None;
-    let mut escaped = false;
-    let mut origin = None;
-    for (idx, ch) in assignment.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if let Some(q) = quote {
-            if ch == '\\' && q == '"' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
+    let build_script_bootstrap = match configured {
+        None => caller_utf8()?,
+        Some(configured) => {
+            let (value, force, relative) = match configured {
+                Value::String(value) => (value.as_str(), false, false),
+                Value::Object(table) => (
+                    table
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .context("env.RUSTC_BOOTSTRAP.value must be a string")?,
+                    table.get("force").and_then(Value::as_bool).unwrap_or(false),
+                    table
+                        .get("relative")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                ),
+                _ => bail!("env.RUSTC_BOOTSTRAP must be a string or table"),
+            };
+            if !force && caller.is_some() {
+                caller_utf8()?
+            } else if !relative || Path::new(value).is_absolute() {
+                Some(value.to_owned())
+            } else {
+                // Cargo resolves relative env values against the origin of the value leaf,
+                // not the origin of the merged table or the build script's directory.
+                let output = query()
+                    .args(["env.RUSTC_BOOTSTRAP.value", "--show-origin"])
+                    .output()
+                    .await
+                    .context("reading Cargo bootstrap value origin")?;
+                ensure!(
+                    output.status.success(),
+                    "Cargo bootstrap origin query failed: {}",
+                    output.status
+                );
+                let origin_text = std::str::from_utf8(&output.stdout)
+                    .context("Cargo bootstrap origin is not UTF-8")?;
+                let assignment = origin_text
+                    .strip_prefix("env.RUSTC_BOOTSTRAP.value = ")
+                    .context("unexpected Cargo bootstrap origin output")?;
+                // Find the comment delimiter outside the TOML string rather than splitting
+                // on a delimiter that may itself occur in the string or origin path.
+                let mut quote = None;
+                let mut escaped = false;
+                let mut origin = None;
+                for (idx, ch) in assignment.char_indices() {
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if let Some(q) = quote {
+                        if ch == '\\' && q == '"' {
+                            escaped = true;
+                        } else if ch == q {
+                            quote = None;
+                        }
+                    } else if ch == '"' || ch == '\'' {
+                        quote = Some(ch);
+                    } else if ch == '#' {
+                        origin = assignment[idx + 1..].strip_prefix(' ');
+                        break;
+                    }
+                }
+                let origin = origin
+                    .context("missing Cargo bootstrap value origin")?
+                    .trim_end_matches(['\r', '\n']);
+                let root = if origin == "--config cli option"
+                    || origin == "default"
+                    || origin.starts_with("environment variable ")
+                {
+                    fs::canonicalize(manifest_dir).context("resolving Cargo working directory")?
+                } else {
+                    Path::new(origin)
+                        .parent()
+                        .and_then(Path::parent)
+                        .context("invalid Cargo bootstrap config origin")?
+                        .to_path_buf()
+                };
+                let resolved = root.join(value);
+                Some(resolved.into_os_string().into_string().map_err(|_| {
+                    anyhow::anyhow!("resolved RUSTC_BOOTSTRAP is not UTF-8")
+                })?)
             }
-        } else if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-        } else if ch == '#' {
-            origin = assignment[idx + 1..].strip_prefix(' ');
-            break;
         }
-    }
-    let origin = origin
-        .context("missing Cargo bootstrap value origin")?
-        .trim_end_matches(['\r', '\n']);
-    let root = if origin == "--config cli option"
-        || origin == "default"
-        || origin.starts_with("environment variable ")
-    {
-        fs::canonicalize(manifest_dir).context("resolving Cargo working directory")?
-    } else {
-        Path::new(origin)
-            .parent()
-            .and_then(Path::parent)
-            .context("invalid Cargo bootstrap config origin")?
-            .to_path_buf()
     };
-    let resolved = root.join(value);
-    Ok(Some(resolved.into_os_string().into_string().map_err(
-        |_| anyhow::anyhow!("resolved RUSTC_BOOTSTRAP is not UTF-8"),
-    )?))
+    Ok(MergedCargoConfig {
+        build_script_bootstrap,
+        config_rustflags,
+    })
 }
 
 pub(super) async fn run_cargo_unit_graph(
@@ -891,7 +1330,7 @@ pub(super) async fn execute_configured_plan(
         } else {
             graph.roots.clone()
         };
-        let bootstrap = build_script_bootstrap(
+        let merged_config = query_merged_cargo_config(
             cargo_bin,
             manifest_dir,
             config,
@@ -901,9 +1340,11 @@ pub(super) async fn execute_configured_plan(
         )
         .await?;
         let codegen = TargetCodegen {
-            build_script_bootstrap: Some(bootstrap.as_deref()),
+            build_script_bootstrap: Some(merged_config.build_script_bootstrap.as_deref()),
             target_cpu: request.target_cpu.as_deref(),
             cpu_flag: !request.no_target_cpu_flag,
+            enzo_device: request.enzo_device.as_deref(),
+            config_rustflags: Some(&merged_config.config_rustflags),
             rustflags: &request.rustflags,
             unit_cfg: &request.unit_cfg,
         };
@@ -1336,8 +1777,37 @@ struct TargetCodegen<'a> {
     build_script_bootstrap: Option<Option<&'a str>>,
     target_cpu: Option<&'a str>,
     cpu_flag: bool,
+    enzo_device: Option<&'a str>,
+    config_rustflags: Option<&'a CargoConfigRustflags>,
     rustflags: &'a [String],
     unit_cfg: &'a [(String, String)],
+}
+
+fn push_unit_cfg(unit: &mut Value, spec: &str) {
+    let val = json!(spec);
+    if let Some(cfg) = unit["identity"]["cfg"].as_array_mut() {
+        cfg.push(val.clone());
+    }
+    if let Some(cfg) = unit.get_mut("cfg").and_then(Value::as_array_mut) {
+        cfg.push(val);
+    }
+}
+
+fn rustflags_has_cfg(flags: &[Value], target_cfg: &str) -> bool {
+    let mut i = 0;
+    while i < flags.len() {
+        match flags[i].as_str() {
+            Some("--cfg") => {
+                if flags.get(i + 1).and_then(Value::as_str) == Some(target_cfg) {
+                    return true;
+                }
+                i += 2;
+            }
+            Some(flag) if flag.strip_prefix("--cfg=") == Some(target_cfg) => return true,
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// `with_cfg` is false for language-root and injected sysroot units: the compile driver matches a language
@@ -1345,10 +1815,24 @@ struct TargetCodegen<'a> {
 /// declares. They still receive the codegen flags.
 fn apply_target_codegen(unit: &mut Value, codegen: &TargetCodegen<'_>, with_cfg: bool) {
     let is_target = unit["identity"]["role"].as_str() == Some("target");
-    let is_solana = unit["identity"]["target_triple"]
+    let target_triple = unit["identity"]["target_triple"]
         .as_str()
-        .is_some_and(is_solana_triple);
+        .unwrap_or("")
+        .to_owned();
+    let is_solana = is_solana_triple(&target_triple);
     if is_target {
+        if let Some(config_rf) = codegen.config_rustflags {
+            let mut cfg_specs = Vec::new();
+            let resolved = config_rf.flags_for_triple(&target_triple, with_cfg, &mut cfg_specs);
+            if let Some(flags) = unit["semantics"]["rustflags"].as_array_mut() {
+                flags.extend(resolved.into_iter().map(|flag| json!(flag)));
+            }
+            if with_cfg {
+                for spec in cfg_specs {
+                    push_unit_cfg(unit, &spec);
+                }
+            }
+        }
         if !is_solana {
             if let Some(cpu) = codegen.target_cpu {
                 if codegen.cpu_flag {
@@ -1357,18 +1841,23 @@ fn apply_target_codegen(unit: &mut Value, codegen: &TargetCodegen<'_>, with_cfg:
                     }
                 }
                 if with_cfg {
-                    let cpu_cfg = json!(format!("eko_cpu=\"{cpu}\""));
-                    if let Some(cfg) = unit["identity"]["cfg"].as_array_mut() {
-                        cfg.push(cpu_cfg.clone());
-                    }
-                    if let Some(cfg) = unit.get_mut("cfg").and_then(Value::as_array_mut) {
-                        cfg.push(cpu_cfg);
-                    }
+                    push_unit_cfg(unit, &format!("eko_cpu=\"{cpu}\""));
                 }
             }
         }
         if let Some(flags) = unit["semantics"]["rustflags"].as_array_mut() {
             flags.extend(codegen.rustflags.iter().map(|flag| json!(flag)));
+        }
+        if !is_solana
+            && with_cfg
+            && codegen.enzo_device.is_some_and(|dev| dev != "none")
+        {
+            push_unit_cfg(unit, "enzo");
+            if let Some(flags) = unit["semantics"]["rustflags"].as_array_mut() {
+                if !rustflags_has_cfg(flags, "enzo") {
+                    flags.push(json!("--cfg=enzo"));
+                }
+            }
         }
         let pkg = unit["identity"]["package_name"]
             .as_str()
@@ -1376,12 +1865,7 @@ fn apply_target_codegen(unit: &mut Value, codegen: &TargetCodegen<'_>, with_cfg:
             .to_string();
         for (p, c) in codegen.unit_cfg {
             if *p == pkg {
-                if let Some(cfg) = unit["identity"]["cfg"].as_array_mut() {
-                    cfg.push(json!(c));
-                }
-                if let Some(cfg) = unit.get_mut("cfg").and_then(Value::as_array_mut) {
-                    cfg.push(json!(c));
-                }
+                push_unit_cfg(unit, c);
             }
         }
     }
@@ -2775,6 +3259,8 @@ mod tests {
             build_script_bootstrap: None,
             target_cpu: Some("graviton3"),
             cpu_flag: true,
+            enzo_device: None,
+            config_rustflags: None,
             rustflags: &rustflags,
             unit_cfg: &[],
         };
@@ -2806,6 +3292,8 @@ mod tests {
             build_script_bootstrap: None,
             target_cpu: Some("graviton3"),
             cpu_flag: true,
+            enzo_device: None,
+            config_rustflags: None,
             rustflags: &["-Copt-level=3".to_owned()],
             unit_cfg: &[],
         };
@@ -2865,6 +3353,8 @@ mod tests {
             build_script_bootstrap: None,
             target_cpu: Some("graviton4"),
             cpu_flag: true,
+            enzo_device: None,
+            config_rustflags: None,
             rustflags: &["-C".to_owned(), "link-arg=--image-base=0x400000".to_owned()],
             unit_cfg: &[],
         };
@@ -2913,6 +3403,110 @@ mod tests {
                 .contains(&json!("-Ctarget-cpu=graviton4"))
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn enzo_device_and_unit_cfg_preserved_with_macos_target_rustflags() {
+        let merged = json!({
+            "build": {
+                "rustflags": ["--cfg", "from_build"]
+            },
+            "target": {
+                "cfg(target_os = \"macos\")": {
+                    "rustflags": [
+                        "--sysroot", "/dev/null",
+                        "-Cpanic=abort",
+                        "-Clink-arg=-framework",
+                        "-Clink-arg=Metal"
+                    ]
+                },
+                "cfg(not(target_os = \"macos\"))": {
+                    "rustflags": ["-Cdefault-linker-libraries=yes"]
+                }
+            }
+        });
+        let config_rf = CargoConfigRustflags::from_merged_config(&merged);
+        let unit_cfg = vec![("app".to_owned(), "custom_flag".to_owned())];
+        let codegen = TargetCodegen {
+            build_script_bootstrap: None,
+            target_cpu: None,
+            cpu_flag: true,
+            enzo_device: Some("apple-gpu"),
+            config_rustflags: Some(&config_rf),
+            rustflags: &[],
+            unit_cfg: &unit_cfg,
+        };
+
+        let mut app = json!({
+            "identity": {
+                "package_name": "app",
+                "role": "target",
+                "target_triple": "aarch64-apple-darwin",
+                "cfg": []
+            },
+            "semantics": { "rustflags": ["-Cpanic=abort"] }
+        });
+        apply_target_codegen(&mut app, &codegen, true);
+        assert_eq!(
+            app["identity"]["cfg"],
+            json!(["custom_flag", "enzo", "from_build"])
+        );
+        assert_eq!(
+            app["semantics"]["rustflags"],
+            json!([
+                "-Cpanic=abort",
+                "-Clink-arg=-framework",
+                "-Clink-arg=Metal",
+                "--cfg=from_build",
+                "--cfg=enzo"
+            ])
+        );
+
+        let mut core_unit = json!({
+            "identity": {
+                "package_name": "core",
+                "role": "target",
+                "target_triple": "aarch64-apple-darwin",
+                "cfg": []
+            },
+            "semantics": { "rustflags": ["-Cpanic=abort"] }
+        });
+        apply_target_codegen(&mut core_unit, &codegen, false);
+        assert_eq!(core_unit["identity"]["cfg"], json!([]));
+        assert_eq!(
+            core_unit["semantics"]["rustflags"],
+            json!([
+                "-Cpanic=abort",
+                "-Clink-arg=-framework",
+                "-Clink-arg=Metal"
+            ])
+        );
+    }
+
+    #[test]
+    fn cfg_target_predicate_matches_triples() {
+        assert!(target_config_key_matches(
+            "cfg(target_os = \"macos\")",
+            "aarch64-apple-darwin"
+        ));
+        assert!(!target_config_key_matches(
+            "cfg(target_os = \"macos\")",
+            "aarch64-unknown-linux-gnu"
+        ));
+        assert!(target_config_key_matches(
+            "cfg(not(target_os = \"macos\"))",
+            "aarch64-unknown-linux-gnu"
+        ));
+        assert!(target_config_key_matches(
+            "cfg(all(target_arch = \"aarch64\", target_os = \"macos\"))",
+            "aarch64-apple-darwin"
+        ));
+        assert!(target_config_key_matches("cfg(unix)", "aarch64-apple-darwin"));
+        assert!(!target_config_key_matches("cfg(windows)", "aarch64-apple-darwin"));
+        assert!(target_config_key_matches(
+            "aarch64-apple-darwin",
+            "aarch64-apple-darwin"
+        ));
     }
 }
 
