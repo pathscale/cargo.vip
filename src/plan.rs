@@ -3508,12 +3508,12 @@ async fn compile_host_build_dependency(
     artifact: &Path,
     resolved: &HashMap<usize, ResolvedBuildScript>,
 ) -> Result<()> {
-    let manifest_dir = find_manifest_dir(
-        unit.target
-            .src_path
-            .as_deref()
-            .with_context(|| format!("build dependency {} has no source path", unit.pkg_id))?,
-    )?;
+    let src_path = unit
+        .target
+        .src_path
+        .as_deref()
+        .with_context(|| format!("build dependency {} has no source path", unit.pkg_id))?;
+    let manifest_dir = find_manifest_dir(src_path)?;
     let kind = target_kind_str(&unit.target);
     let name = crate_name(&unit.target);
     let expected = if kind == "proc-macro" {
@@ -3531,6 +3531,7 @@ async fn compile_host_build_dependency(
     let mut command = tokio::process::Command::new(rustc);
     command.current_dir(&manifest_dir);
     command
+        .arg(src_path)
         .arg("--crate-type")
         .arg(if kind == "proc-macro" {
             "proc-macro"
@@ -3644,13 +3645,12 @@ async fn compile_build_script_graph(
         .await?;
     }
 
-    let manifest_dir = find_manifest_dir(
-        build_unit
-            .target
-            .src_path
-            .as_deref()
-            .context("build-script unit has no source path")?,
-    )?;
+    let src_path = build_unit
+        .target
+        .src_path
+        .as_deref()
+        .context("build-script unit has no source path")?;
+    let manifest_dir = find_manifest_dir(src_path)?;
     let image = work_dir.join("build-script");
     if image.exists() {
         let _ = fs::remove_file(&image);
@@ -3658,6 +3658,7 @@ async fn compile_build_script_graph(
     let mut command = tokio::process::Command::new(&rustc);
     command.current_dir(&manifest_dir);
     command
+        .arg(src_path)
         .arg("--crate-type")
         .arg("bin")
         .arg("--crate-name")
