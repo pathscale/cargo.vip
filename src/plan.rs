@@ -3362,7 +3362,7 @@ async fn resolve_build_scripts(
                     && unit.dependencies.iter().any(|dep| dep.index == run_idx)
             })
             .unwrap_or(run_unit);
-        let (target_triple, _) = unit_role_and_triple(consumer, host);
+        let (_, target_triple) = unit_role_and_triple(consumer, host);
         let package = parse_pkg_id(&run_unit.pkg_id)?;
         let features: Vec<String> = if !run_unit.features.is_empty() {
             run_unit.features.iter().cloned().collect()
