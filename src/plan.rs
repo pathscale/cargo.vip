@@ -1708,6 +1708,110 @@ fn topo_closure(root: usize, graph: &SerializedUnitGraph) -> Vec<usize> {
     order
 }
 
+fn is_builtin_host_crate_name(name: &str) -> bool {
+    matches!(
+        name,
+        "core"
+            | "alloc"
+            | "std"
+            | "eko"
+            | "compiler_builtins"
+            | "panic_abort"
+            | "unwind"
+            | "std_detect"
+            | "proc_macro"
+    )
+}
+
+fn resolve_host_ekostd_root(bootstrap_dir: &Path) -> Option<PathBuf> {
+    let has_layout = |dir: &Path| {
+        [
+            "bootstrap/core/src/lib.rs",
+            "bootstrap/alloc/src/lib.rs",
+            "bootstrap/compiler_builtins/src/lib.rs",
+            "bootstrap/libm-rs/src/lib.rs",
+            "src/lib.rs",
+            "crates/eko-host-std/src/lib.rs",
+        ]
+        .iter()
+        .all(|rel| dir.join(rel).is_file())
+    };
+    let mut candidates = Vec::new();
+    if let Some(raw) = std::env::var_os("EKO_STD_ROOT") {
+        if !raw.is_empty() {
+            candidates.push(PathBuf::from(raw));
+        }
+    }
+    let bootstrap = bootstrap_dir
+        .canonicalize()
+        .unwrap_or_else(|_| bootstrap_dir.to_path_buf());
+    if let Some(parent) = bootstrap.parent() {
+        candidates.push(parent.to_path_buf());
+    }
+    candidates.push(bootstrap);
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("ekostd"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("ekostd"));
+        }
+    }
+    candidates.into_iter().find(|candidate| has_layout(candidate)).map(|found| {
+        found.canonicalize().unwrap_or(found)
+    })
+}
+
+fn ekostd_libm_rs_features(triple: &str) -> Vec<&'static str> {
+    let mut parts = triple.split('-');
+    let arch = parts.next().unwrap_or("");
+    let _vendor = parts.next();
+    let os = parts.next().unwrap_or("");
+    if os == "macos" || os == "linux" || (arch == "aarch64" && os == "none") {
+        vec!["arch", "eko-shim"]
+    } else {
+        vec!["eko-shim"]
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_host_ekostd_unit(
+    units: &mut Vec<Value>,
+    key: &str,
+    package_name: &str,
+    package_version: &str,
+    crate_name: &str,
+    logical_root: &str,
+    edition: &str,
+    target_triple: &str,
+    crate_root: &Path,
+    features: &[&str],
+) {
+    units.push(json!({
+        "key": key,
+        "identity": {
+            "package_namespace": "ekostd",
+            "package_name": package_name,
+            "package_version": package_version,
+            "crate_name": crate_name,
+            "logical_target": crate_name,
+            "logical_root": logical_root,
+            "kind": "library",
+            "role": "host",
+            "target_triple": target_triple,
+            "edition": edition,
+            "panic_strategy": "abort",
+            "features": features,
+            "cfg": []
+        },
+        "crate_root": crate_root.display().to_string(),
+        "generator": "none",
+        "semantics": {
+            "debug_assertions": false,
+            "overflow_checks": false,
+            "rustflags": ["-Cpanic=abort"]
+        }
+    }));
+}
+
 fn build_language_roots(
     root_unit: &SerializedUnit,
     bootstrap_dir: &Path,
@@ -2045,6 +2149,11 @@ fn emit_source_graphs(
         let keep_host = resolved_build_scripts.map(|_| {
             host_units_to_keep(root_idx, &closure, graph, host, &language_units)
         });
+        let (root_role, root_triple) = unit_role_and_triple(root_unit, host);
+        let root_kind = target_kind_str(&root_unit.target);
+        let is_host_tool =
+            matches!(root_kind, "build-script" | "proc-macro") && root_role == "host";
+        let mut host_tool_deps: Vec<usize> = Vec::new();
 
         let mut units_json = Vec::with_capacity(closure.len());
         let mut edges_json = Vec::new();
@@ -2065,6 +2174,12 @@ fn emit_source_graphs(
                     continue;
                 }
             }
+            if is_host_tool
+                && unit_idx != root_idx
+                && is_builtin_host_crate_name(&crate_name(&unit.target))
+            {
+                continue;
+            }
             let key = unit_key(unit_idx);
             let (role, triple) = unit_role_and_triple(unit, host);
             let pkg = parse_pkg_id(&unit.pkg_id)?;
@@ -2078,7 +2193,11 @@ fn emit_source_graphs(
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-            let panic_strategy = effective_panic_strategy(unit);
+            let panic_strategy = if is_host_tool {
+                "abort"
+            } else {
+                effective_panic_strategy(unit)
+            };
             let rustflags = if panic_strategy == "abort" {
                 vec!["-Cpanic=abort".to_owned()]
             } else {
@@ -2105,8 +2224,16 @@ fn emit_source_graphs(
                 "crate_root": crate_root,
                 "generator": "none",
                 "semantics": {
-                    "debug_assertions": unit.profile.debug_assertions,
-                    "overflow_checks": unit.profile.overflow_checks,
+                    "debug_assertions": if is_host_tool {
+                        false
+                    } else {
+                        unit.profile.debug_assertions
+                    },
+                    "overflow_checks": if is_host_tool {
+                        false
+                    } else {
+                        unit.profile.overflow_checks
+                    },
                     "rustflags": rustflags
                 }
             });
@@ -2134,6 +2261,12 @@ fn emit_source_graphs(
                 projected["sticky"] = json!(true);
             }
             units_json.push(projected);
+            if is_host_tool {
+                if unit_idx != root_idx {
+                    host_tool_deps.push(unit_idx);
+                }
+                continue;
+            }
 
             let mut sorted_deps: Vec<&SerializedUnitDep> = unit.dependencies.iter().collect();
             sorted_deps.sort_by_key(|dep| (dep.extern_crate_name.clone(), unit_key(dep.index)));
@@ -2192,9 +2325,202 @@ fn emit_source_graphs(
             }
         }
 
+        if is_host_tool {
+            let ekostd_root = resolve_host_ekostd_root(bootstrap_dir).with_context(|| {
+                format!(
+                    "missing ekostd source tree for host build-script/proc-macro compilation: expected bootstrap/{{core,alloc,compiler_builtins,libm-rs}}, src/lib.rs and crates/eko-host-std next to --language-roots ({}) or in EKO_STD_ROOT",
+                    bootstrap_dir.display()
+                )
+            })?;
+            let core_lib = ekostd_root.join("bootstrap/core/src/lib.rs");
+            let alloc_lib = ekostd_root.join("bootstrap/alloc/src/lib.rs");
+            let cb_lib = ekostd_root.join("bootstrap/compiler_builtins/src/lib.rs");
+            let libm_lib = ekostd_root.join("bootstrap/libm-rs/src/lib.rs");
+            let eko_lib = ekostd_root.join("src/lib.rs");
+            let host_std_lib = ekostd_root.join("crates/eko-host-std/src/lib.rs");
+            let proc_macro_lib = ekostd_root.join("crates/eko-proc-macro/src/lib.rs");
+
+            language_roots.clear();
+            language_roots.push(json!({
+                "crate": "core",
+                "crate_root": core_lib.display().to_string(),
+                "edition": "2024",
+                "panic_strategy": "abort",
+                "target_triple": root_triple,
+                "cfg": []
+            }));
+            language_roots.push(json!({
+                "crate": "alloc",
+                "crate_root": alloc_lib.display().to_string(),
+                "edition": "2024",
+                "panic_strategy": "abort",
+                "target_triple": root_triple,
+                "cfg": []
+            }));
+
+            push_host_ekostd_unit(
+                &mut units_json,
+                "core",
+                "eko-core",
+                "0.0.1",
+                "core",
+                "bootstrap/core/src/lib.rs",
+                "2024",
+                &root_triple,
+                &core_lib,
+                &[],
+            );
+            push_host_ekostd_unit(
+                &mut units_json,
+                "alloc",
+                "eko-alloc",
+                "0.0.1",
+                "alloc",
+                "bootstrap/alloc/src/lib.rs",
+                "2024",
+                &root_triple,
+                &alloc_lib,
+                &[],
+            );
+            push_host_ekostd_unit(
+                &mut units_json,
+                "compiler_builtins",
+                "eko-compiler-builtins",
+                "0.0.1",
+                "compiler_builtins",
+                "bootstrap/compiler_builtins/src/lib.rs",
+                "2021",
+                &root_triple,
+                &cb_lib,
+                &[],
+            );
+            let libm_features = ekostd_libm_rs_features(&root_triple);
+            push_host_ekostd_unit(
+                &mut units_json,
+                "libm_rs",
+                "libm-rs",
+                "0.1.0",
+                "libm_rs",
+                "bootstrap/libm-rs/src/lib.rs",
+                "2021",
+                &root_triple,
+                &libm_lib,
+                &libm_features,
+            );
+            push_host_ekostd_unit(
+                &mut units_json,
+                "eko",
+                "ekostd",
+                "0.2.13",
+                "eko",
+                "src/lib.rs",
+                "2021",
+                &root_triple,
+                &eko_lib,
+                &[],
+            );
+            push_host_ekostd_unit(
+                &mut units_json,
+                "std",
+                "eko-host-std",
+                "0.0.1",
+                "std",
+                "crates/eko-host-std/src/lib.rs",
+                "2021",
+                &root_triple,
+                &host_std_lib,
+                &[],
+            );
+            let has_proc_macros = host_tool_deps.iter().any(|&idx| {
+                let unit = &graph.units[idx];
+                target_kind_str(&unit.target) == "proc-macro"
+                    || crate_name(&unit.target) == "proc_macro2"
+                    || sorted_features(unit).iter().any(|f| *f == "proc-macro")
+            });
+            if has_proc_macros {
+                ensure!(
+                    proc_macro_lib.is_file(),
+                    "missing {} for build-script/proc-macro host compilation",
+                    proc_macro_lib.display()
+                );
+                push_host_ekostd_unit(
+                    &mut units_json,
+                    "proc_macro",
+                    "eko-proc-macro",
+                    "0.0.1",
+                    "proc_macro",
+                    "crates/eko-proc-macro/src/lib.rs",
+                    "2024",
+                    &root_triple,
+                    &proc_macro_lib,
+                    &["host-std"],
+                );
+            }
+
+            edges_json.clear();
+            let mut seen_edges = HashSet::<(String, String)>::new();
+            let mut push_edge = |from: &str, extern_name: &str, to: &str, kind: &str| {
+                if seen_edges.insert((from.to_owned(), extern_name.to_owned())) {
+                    edges_json.push(json!({
+                        "from": from,
+                        "extern_name": extern_name,
+                        "to": to,
+                        "kind": kind,
+                        "role": "host"
+                    }));
+                }
+            };
+            push_edge("eko", "libm_rs", "libm_rs", "rust");
+            push_edge("std", "eko", "eko", "rust");
+            push_edge(&root_key, "std", "std", "rust");
+            push_edge(&root_key, "compiler_builtins", "compiler_builtins", "rust");
+            if has_proc_macros {
+                push_edge("proc_macro", "eko", "eko", "rust");
+                push_edge("proc_macro", "std", "std", "rust");
+            }
+            for &dep_idx in &host_tool_deps {
+                let dep_key = unit_key(dep_idx);
+                push_edge(&dep_key, "std", "std", "rust");
+                if has_proc_macros {
+                    push_edge(&dep_key, "proc_macro", "proc_macro", "rust");
+                }
+            }
+            let mut key_for = HashMap::<usize, String>::new();
+            key_for.insert(root_idx, root_key.clone());
+            for &dep_idx in &host_tool_deps {
+                key_for.insert(dep_idx, unit_key(dep_idx));
+            }
+            for from_idx in std::iter::once(root_idx).chain(host_tool_deps.iter().copied()) {
+                let from_key = key_for[&from_idx].clone();
+                for dep in &graph.units[from_idx].dependencies {
+                    let dep_unit = &graph.units[dep.index];
+                    let dep_crate = crate_name(&dep_unit.target);
+                    if dep_crate == "eko" {
+                        push_edge(&from_key, &dep.extern_crate_name, "eko", "rust");
+                        continue;
+                    }
+                    if has_proc_macros && dep_crate == "proc_macro" {
+                        push_edge(&from_key, &dep.extern_crate_name, "proc_macro", "rust");
+                        continue;
+                    }
+                    if is_builtin_host_crate_name(&dep_crate) {
+                        continue;
+                    }
+                    if let Some(to_key) = key_for.get(&dep.index) {
+                        let kind = if target_kind_str(&dep_unit.target) == "proc-macro" {
+                            "proc-macro"
+                        } else {
+                            "rust"
+                        };
+                        push_edge(&from_key, &dep.extern_crate_name, to_key, kind);
+                    }
+                }
+            }
+        }
+
         let core_lib = bootstrap_dir.join("core/src/lib.rs");
         let alloc_lib = bootstrap_dir.join("alloc/src/lib.rs");
-        if language_roots.is_empty() && core_lib.is_file() && alloc_lib.is_file() {
+        if !is_host_tool && language_roots.is_empty() && core_lib.is_file() && alloc_lib.is_file() {
             let (root_role, root_triple) = unit_role_and_triple(root_unit, host);
             let root_panic = effective_panic_strategy(root_unit);
             let rustflags: Vec<String> = if root_panic == "abort" {
