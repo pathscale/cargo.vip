@@ -1363,15 +1363,9 @@ pub(super) async fn execute_configured_plan(
                 &graph,
                 &selected_roots,
                 host,
-                &language_roots,
-                &graph_dir,
                 out_dir,
-                request,
                 &merged_config,
                 envs,
-                &codegen,
-                compiler_client,
-                &socket,
             )
             .await?;
             let emitted = emit_source_graphs(
@@ -3235,15 +3229,9 @@ async fn resolve_build_scripts(
     graph: &SerializedUnitGraph,
     selected_roots: &[usize],
     host: &str,
-    language_roots: &Path,
-    graph_dir: &Path,
     out_dir: &Path,
-    request: &PlanRequest,
     merged_config: &MergedCargoConfig,
     envs: &[(String, String)],
-    codegen: &TargetCodegen<'_>,
-    compiler_client: &Path,
-    socket: &Path,
 ) -> Result<HashMap<usize, ResolvedBuildScript>> {
     let mut needed: Vec<usize> = Vec::new();
     for &root_idx in selected_roots {
@@ -3265,6 +3253,13 @@ async fn resolve_build_scripts(
     let scripts_dir = out_dir.join("build-scripts");
     fs::create_dir_all(&scripts_dir)
         .with_context(|| format!("creating build-script directory {}", scripts_dir.display()))?;
+    let deps_dir = scripts_dir.join("build-script-deps");
+    if deps_dir.exists() {
+        fs::remove_dir_all(&deps_dir)
+            .with_context(|| format!("resetting build-script deps dir {}", deps_dir.display()))?;
+    }
+    fs::create_dir_all(&deps_dir)
+        .with_context(|| format!("creating build-script deps dir {}", deps_dir.display()))?;
 
     let mut resolved: HashMap<usize, ResolvedBuildScript> = HashMap::new();
     while !needed.is_empty() {
@@ -3323,34 +3318,15 @@ async fn resolve_build_scripts(
         fs::create_dir_all(&out_subdir)
             .with_context(|| format!("creating OUT_DIR {}", out_subdir.display()))?;
         let out_subdir = fs::canonicalize(&out_subdir)?;
-        let obj_dir = work_dir.join("obj");
-        fs::create_dir_all(&obj_dir)?;
-
-        let build_graph_dir = graph_dir
-            .join("build-scripts")
-            .join(format!("run-unit-{run_idx}"));
-        fs::create_dir_all(&build_graph_dir)?;
-        let emitted = emit_source_graphs(
-            &[build_idx],
-            graph,
-            host,
-            language_roots,
-            &build_graph_dir,
-            codegen,
-            Some(&resolved),
-            false,
-        )?;
-        let build_graph = emitted
-            .first()
-            .context("build-script source graph was not emitted")?;
         let image = compile_build_script_graph(
-            compiler_client,
-            socket,
-            request,
-            &build_graph.graph_path,
-            &obj_dir,
-            &work_dir,
+            graph,
+            build_idx,
             build_unit,
+            host,
+            &deps_dir,
+            &out_subdir,
+            &work_dir,
+            &resolved,
         )
         .await?;
 
@@ -3429,71 +3405,310 @@ fn find_manifest_dir(crate_root: &Path) -> Result<PathBuf> {
     }
 }
 
-async fn compile_build_script_graph(
-    compiler_client: &Path,
-    socket: &Path,
-    request: &PlanRequest,
-    graph_path: &Path,
-    obj_dir: &Path,
-    work_dir: &Path,
-    build_unit: &SerializedUnit,
-) -> Result<PathBuf> {
-    let mut command = if request.isolated {
-        crate::publish_verify::isolated_command(compiler_client)
+fn host_rustc() -> std::ffi::OsString {
+    std::env::var_os("RUSTC")
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "rustc".into())
+}
+
+fn host_artifact_path(deps_dir: &Path, unit_idx: usize, unit: &SerializedUnit) -> PathBuf {
+    let name = crate_name(&unit.target);
+    if target_kind_str(&unit.target) == "proc-macro" {
+        deps_dir.join(format!(
+            "{}{}-{}.{}",
+            std::env::consts::DLL_PREFIX,
+            name,
+            unit_idx,
+            std::env::consts::DLL_EXTENSION
+        ))
     } else {
-        tokio::process::Command::new(compiler_client)
+        deps_dir.join(format!("lib{name}-{unit_idx}.rlib"))
+    }
+}
+
+fn configure_host_package_env(
+    command: &mut tokio::process::Command,
+    unit: &SerializedUnit,
+    manifest_dir: &Path,
+    out_dir: Option<&Path>,
+) -> Result<()> {
+    let package = parse_pkg_id(&unit.pkg_id)?;
+    let (version_base, version_pre) = package
+        .version
+        .split_once('-')
+        .unwrap_or((package.version.as_str(), ""));
+    let mut version_parts = version_base.split('.');
+    let major = version_parts.next().unwrap_or("0");
+    let minor = version_parts.next().unwrap_or("0");
+    let patch = version_parts
+        .next()
+        .unwrap_or("0")
+        .split('+')
+        .next()
+        .unwrap_or("0");
+    command
+        .env("CARGO_MANIFEST_DIR", manifest_dir)
+        .env("CARGO_MANIFEST_PATH", manifest_dir.join("Cargo.toml"))
+        .env("CARGO_PKG_NAME", &package.name)
+        .env("CARGO_PKG_VERSION", &package.version)
+        .env("CARGO_PKG_VERSION_MAJOR", major)
+        .env("CARGO_PKG_VERSION_MINOR", minor)
+        .env("CARGO_PKG_VERSION_PATCH", patch)
+        .env("CARGO_PKG_VERSION_PRE", version_pre);
+    if let Some(out_dir) = out_dir {
+        command.env("OUT_DIR", out_dir);
+    }
+    Ok(())
+}
+
+fn push_host_unit_cfgs(command: &mut tokio::process::Command, unit: &SerializedUnit) {
+    for feature in &unit.features {
+        command.arg("--cfg").arg(format!("feature=\"{feature}\""));
+    }
+}
+
+fn host_build_dependency_units(
+    graph: &SerializedUnitGraph,
+    build_idx: usize,
+    host: &str,
+) -> Vec<usize> {
+    topo_closure(build_idx, graph)
+        .into_iter()
+        .filter(|&unit_idx| {
+            if unit_idx == build_idx {
+                return false;
+            }
+            let unit = &graph.units[unit_idx];
+            if unit.mode == "run-custom-build" || target_kind_str(&unit.target) == "build-script" {
+                return false;
+            }
+            if !matches!(target_kind_str(&unit.target), "library" | "proc-macro") {
+                return false;
+            }
+            if unit
+                .platform
+                .as_deref()
+                .is_some_and(|platform| platform != host)
+            {
+                return false;
+            }
+            !is_builtin_host_crate_name(&crate_name(&unit.target))
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compile_host_build_dependency(
+    rustc: &std::ffi::OsStr,
+    graph: &SerializedUnitGraph,
+    unit_idx: usize,
+    unit: &SerializedUnit,
+    artifacts: &HashMap<usize, PathBuf>,
+    deps_dir: &Path,
+    artifact: &Path,
+    resolved: &HashMap<usize, ResolvedBuildScript>,
+) -> Result<()> {
+    let manifest_dir = find_manifest_dir(
+        unit.target
+            .src_path
+            .as_deref()
+            .with_context(|| format!("build dependency {} has no source path", unit.pkg_id))?,
+    )?;
+    let kind = target_kind_str(&unit.target);
+    let name = crate_name(&unit.target);
+    let expected = if kind == "proc-macro" {
+        deps_dir.join(format!(
+            "{}{}.{}",
+            std::env::consts::DLL_PREFIX,
+            name,
+            std::env::consts::DLL_EXTENSION
+        ))
+    } else {
+        deps_dir.join(format!("lib{name}.rlib"))
     };
-    command.arg("--socket").arg(socket).arg("compile");
-    if build_unit.profile.opt_level == "0" {
-        command.arg("-O0");
-    } else if let Some(level) = request.opt_level.as_deref() {
-        command.arg(format!("-{level}"));
-    }
-    for rule in &request.filter {
-        command.arg("--filter").arg(rule);
-    }
-    if request.timing {
-        command.arg("--timing");
-    }
-    if let Some(device) = request.enzo_device.as_deref() {
-        command.arg(format!("--enzo-device={device}"));
-    }
+    let _ = fs::remove_file(&expected);
+
+    let mut command = tokio::process::Command::new(rustc);
+    command.current_dir(&manifest_dir);
     command
-        .arg("--function-objects")
-        .arg(format!("--source-graph={}", graph_path.display()))
-        .arg("--target")
-        .arg(format!("dir={}", obj_dir.display()));
-    let stdout_path = work_dir.join("compile.stdout.log");
-    let stderr_path = work_dir.join("compile.stderr.log");
-    let stdout_file = File::create(&stdout_path)?;
-    let stderr_file = File::create(&stderr_path)?;
-    command
-        .stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file));
-    let status = command
-        .status()
+        .arg("--crate-type")
+        .arg(if kind == "proc-macro" {
+            "proc-macro"
+        } else {
+            "lib"
+        })
+        .arg("--crate-name")
+        .arg(&name)
+        .arg("--edition")
+        .arg(&unit.target.edition)
+        .arg("-C")
+        .arg("opt-level=0")
+        .arg("-L")
+        .arg(format!("dependency={}", deps_dir.display()))
+        .arg("--out-dir")
+        .arg(deps_dir);
+    push_host_unit_cfgs(&mut command, unit);
+    let mut dep_out_dir: Option<PathBuf> = None;
+    for dep in &unit.dependencies {
+        let dep_unit = &graph.units[dep.index];
+        if dep_unit.mode == "run-custom-build" {
+            if let Some(output) = resolved.get(&dep.index) {
+                for cfg in &output.cfgs {
+                    command.arg("--cfg").arg(cfg);
+                }
+                for (key, value) in &output.envs {
+                    if key == "OUT_DIR" {
+                        dep_out_dir = Some(PathBuf::from(value));
+                    }
+                    command.env(key, value);
+                }
+            }
+            continue;
+        }
+        if let Some(path) = artifacts.get(&dep.index) {
+            command
+                .arg("--extern")
+                .arg(format!("{}={}", dep.extern_crate_name, path.display()));
+        } else if target_kind_str(&dep_unit.target) != "build-script"
+            && !is_builtin_host_crate_name(&crate_name(&dep_unit.target))
+        {
+            bail!(
+                "missing host artifact for build dependency {} of unit {}",
+                dep.index,
+                unit_key(unit_idx)
+            );
+        }
+    }
+    configure_host_package_env(&mut command, unit, &manifest_dir, dep_out_dir.as_deref())?;
+    let output = command
+        .output()
         .await
-        .with_context(|| format!("invoking {} for build script", compiler_client.display()))?;
-    if !status.success() {
-        let diagnostic = first_diagnostic_from_file(&stderr_path)
-            .or_else(|| first_diagnostic_from_file(&stdout_path))
+        .with_context(|| format!("invoking rustc for build dependency {}", unit.pkg_id))?;
+    if !output.status.success() {
+        let diagnostic = first_diagnostic(&output.stderr)
+            .or_else(|| first_diagnostic(&output.stdout))
+            .unwrap_or_else(|| "no rustc output".to_owned());
+        bail!(
+            "compiling host build dependency {} (unit {}) failed: {diagnostic}",
+            unit.pkg_id,
+            unit_key(unit_idx)
+        );
+    }
+    if !expected.is_file() {
+        bail!(
+            "host rustc did not produce expected artifact {} for {}",
+            expected.display(),
+            unit.pkg_id
+        );
+    }
+    fs::rename(&expected, artifact).with_context(|| {
+        format!(
+            "caching host artifact {} as {}",
+            expected.display(),
+            artifact.display()
+        )
+    })?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn compile_build_script_graph(
+    graph: &SerializedUnitGraph,
+    build_idx: usize,
+    build_unit: &SerializedUnit,
+    host: &str,
+    deps_dir: &Path,
+    out_dir: &Path,
+    work_dir: &Path,
+    resolved: &HashMap<usize, ResolvedBuildScript>,
+) -> Result<PathBuf> {
+    let rustc = host_rustc();
+    let mut artifacts: HashMap<usize, PathBuf> = HashMap::new();
+    for unit_idx in host_build_dependency_units(graph, build_idx, host) {
+        let unit = &graph.units[unit_idx];
+        let artifact = host_artifact_path(deps_dir, unit_idx, unit);
+        artifacts.insert(unit_idx, artifact.clone());
+        if artifact.is_file() {
+            continue;
+        }
+        compile_host_build_dependency(
+            &rustc,
+            graph,
+            unit_idx,
+            unit,
+            &artifacts,
+            deps_dir,
+            &artifact,
+            resolved,
+        )
+        .await?;
+    }
+
+    let manifest_dir = find_manifest_dir(
+        build_unit
+            .target
+            .src_path
+            .as_deref()
+            .context("build-script unit has no source path")?,
+    )?;
+    let image = work_dir.join("build-script");
+    if image.exists() {
+        let _ = fs::remove_file(&image);
+    }
+    let mut command = tokio::process::Command::new(&rustc);
+    command.current_dir(&manifest_dir);
+    command
+        .arg("--crate-type")
+        .arg("bin")
+        .arg("--crate-name")
+        .arg(crate_name(&build_unit.target))
+        .arg("--edition")
+        .arg(&build_unit.target.edition)
+        .arg("-C")
+        .arg("opt-level=0")
+        .arg("-L")
+        .arg(format!("dependency={}", deps_dir.display()))
+        .arg("-o")
+        .arg(&image);
+    push_host_unit_cfgs(&mut command, build_unit);
+    for dep in &build_unit.dependencies {
+        let dep_unit = &graph.units[dep.index];
+        if dep_unit.mode == "run-custom-build" {
+            continue;
+        }
+        if let Some(path) = artifacts.get(&dep.index) {
+            command
+                .arg("--extern")
+                .arg(format!("{}={}", dep.extern_crate_name, path.display()));
+        } else if target_kind_str(&dep_unit.target) != "build-script"
+            && !is_builtin_host_crate_name(&crate_name(&dep_unit.target))
+        {
+            bail!(
+                "missing host artifact for build-script dependency {} of {}",
+                dep.index,
+                build_unit.pkg_id
+            );
+        }
+    }
+    configure_host_package_env(&mut command, build_unit, &manifest_dir, Some(out_dir))?;
+    let output = command
+        .output()
+        .await
+        .with_context(|| format!("invoking rustc for build script {}", build_unit.pkg_id))?;
+    let _ = fs::write(work_dir.join("compile.stdout.log"), &output.stdout);
+    let _ = fs::write(work_dir.join("compile.stderr.log"), &output.stderr);
+    if !output.status.success() {
+        let diagnostic = first_diagnostic(&output.stderr)
+            .or_else(|| first_diagnostic(&output.stdout))
             .unwrap_or_else(|| "no compiler output".to_owned());
         bail!("compiling build script failed: {diagnostic}");
     }
-    let image = find_published_source_image(obj_dir, &stdout_path)
-        .with_context(|| format!("build-script compile produced no source_graph_image for {}", graph_path.display()))?;
-    let dest = work_dir.join("build-script");
-    if dest.exists() {
-        let _ = fs::remove_file(&dest);
-    }
-    fs::copy(&image, &dest)
-        .with_context(|| format!("copying build-script image {}", image.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&image, fs::Permissions::from_mode(0o755))?;
     }
-    Ok(dest)
+    Ok(image)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3647,10 +3862,22 @@ async fn execute_build_script(
     let _ = fs::write(work_dir.join("build-script.stdout.log"), &stdout_text);
     let _ = fs::write(work_dir.join("build-script.stderr.log"), &stderr_text);
     if !output.status.success() {
-        let status = output
-            .status
-            .code()
-            .map_or_else(|| "signal".to_owned(), |code| code.to_string());
+        let status = if let Some(code) = output.status.code() {
+            code.to_string()
+        } else {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                output
+                    .status
+                    .signal()
+                    .map_or_else(|| "signal".to_owned(), |signal| format!("signal {signal}"))
+            }
+            #[cfg(not(unix))]
+            {
+                "signal".to_owned()
+            }
+        };
         let diagnostic = stderr_text
             .lines()
             .find(|line| !line.trim().is_empty())
