@@ -2,7 +2,7 @@ use crate::cli::Args;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -1348,14 +1348,6 @@ pub(super) async fn execute_configured_plan(
             rustflags: &request.rustflags,
             unit_cfg: &request.unit_cfg,
         };
-        let emitted = emit_source_graphs(
-            &selected_roots,
-            &graph,
-            host,
-            &language_roots,
-            &graph_dir,
-            &codegen,
-        )?;
         if let Some(compiler_client) = &request.compile_with {
             let socket = match &request.socket {
                 Some(path) => path.clone(),
@@ -1367,6 +1359,31 @@ pub(super) async fn execute_configured_plan(
                 .out_dir
                 .as_deref()
                 .context("--out-dir is required when --compile-with is used")?;
+            let resolved_build_scripts = resolve_build_scripts(
+                &graph,
+                &selected_roots,
+                host,
+                &language_roots,
+                &graph_dir,
+                out_dir,
+                request,
+                &merged_config,
+                envs,
+                &codegen,
+                compiler_client,
+                &socket,
+            )
+            .await?;
+            let emitted = emit_source_graphs(
+                &selected_roots,
+                &graph,
+                host,
+                &language_roots,
+                &graph_dir,
+                &codegen,
+                Some(&resolved_build_scripts),
+                true,
+            )?;
             compile_emitted_graphs(
                 compiler_client,
                 &socket,
@@ -1376,6 +1393,17 @@ pub(super) async fn execute_configured_plan(
                 &emitted,
             )
             .await?;
+        } else {
+            emit_source_graphs(
+                &selected_roots,
+                &graph,
+                host,
+                &language_roots,
+                &graph_dir,
+                &codegen,
+                None,
+                true,
+            )?;
         }
     } else {
         println!("PLAN-ONLY no source-graph emission or compiler execution requested");
@@ -1938,6 +1966,8 @@ pub(super) fn emit_source_graphs_from_json(
         &inferred,
         out_dir,
         &TargetCodegen::default(),
+        None,
+        true,
     )?
     .into_iter()
     .map(|item| (item.root_key, item.graph_path))
@@ -1972,6 +2002,8 @@ fn emit_source_graphs(
     bootstrap_dir: &Path,
     out_dir: &Path,
     codegen: &TargetCodegen<'_>,
+    resolved_build_scripts: Option<&HashMap<usize, ResolvedBuildScript>>,
+    announce: bool,
 ) -> Result<Vec<EmittedGraph>> {
     fs::create_dir_all(out_dir).with_context(|| {
         format!(
@@ -2010,6 +2042,9 @@ fn emit_source_graphs(
             );
             continue;
         }
+        let keep_host = resolved_build_scripts.map(|_| {
+            host_units_to_keep(root_idx, &closure, graph, host, &language_units)
+        });
 
         let mut units_json = Vec::with_capacity(closure.len());
         let mut edges_json = Vec::new();
@@ -2019,6 +2054,16 @@ fn emit_source_graphs(
             let unit = &graph.units[unit_idx];
             if unit.mode == "run-custom-build" {
                 continue;
+            }
+            if let Some(keep) = &keep_host {
+                let kind = target_kind_str(&unit.target);
+                let (role, _) = unit_role_and_triple(unit, host);
+                if kind == "build-script" && unit_idx != root_idx {
+                    continue;
+                }
+                if role == "host" && !keep.contains(&unit_idx) {
+                    continue;
+                }
             }
             let key = unit_key(unit_idx);
             let (role, triple) = unit_role_and_triple(unit, host);
@@ -2066,6 +2111,17 @@ fn emit_source_graphs(
                 }
             });
             apply_target_codegen(&mut projected, codegen, !language_units.contains(&unit_idx));
+            if let Some(resolved) = resolved_build_scripts {
+                apply_resolved_build_script_outputs(
+                    &mut projected,
+                    unit_idx,
+                    unit,
+                    graph,
+                    host,
+                    resolved,
+                )?;
+                canonicalize_unit_cfg(&mut projected);
+            }
             if let Some(previous) = identities.insert(projected["identity"].to_string(), unit_idx) {
                 ensure!(
                     previous == unit_idx,
@@ -2088,6 +2144,16 @@ fn emit_source_graphs(
                 let dep_unit = graph.units.get(dep.index).with_context(|| {
                     format!("dependency unit index {} out of bounds", dep.index)
                 })?;
+                if let Some(keep) = &keep_host {
+                    let dep_role = unit_role_and_triple(dep_unit, host).0;
+                    if dep_unit.mode == "run-custom-build"
+                        || (target_kind_str(&dep_unit.target) == "build-script"
+                            && dep.index != root_idx)
+                        || (dep_role == "host" && !keep.contains(&dep.index))
+                    {
+                        continue;
+                    }
+                }
                 if dep_unit.mode == "run-custom-build" {
                     for build_dep in &dep_unit.dependencies {
                         if language_units.contains(&build_dep.index) {
@@ -2641,7 +2707,9 @@ fn emit_source_graphs(
         body.push(b'\n');
         fs::write(&graph_path, body)
             .with_context(|| format!("writing source-graph {}", graph_path.display()))?;
-        println!("SOURCE-GRAPH root={root_key} path={}", graph_path.display());
+        if announce {
+            println!("SOURCE-GRAPH root={root_key} path={}", graph_path.display());
+        }
         let (_, root_triple) = unit_role_and_triple(root_unit, host);
         let root_kind = target_kind_str(&root_unit.target);
         emitted.push(EmittedGraph {
@@ -2655,6 +2723,713 @@ fn emit_source_graphs(
         });
     }
     Ok(emitted)
+}
+
+#[derive(Debug, Clone, Default)]
+struct ResolvedBuildScript {
+    cfgs: Vec<String>,
+    envs: Vec<(String, String)>,
+    inputs: Vec<String>,
+    outputs: Vec<String>,
+    link_libs: Vec<String>,
+    link_search: Vec<String>,
+    link_args: Vec<String>,
+    link_arg_bins: Vec<String>,
+    link_arg_bin: Vec<(String, String)>,
+}
+
+fn host_units_to_keep(
+    root_idx: usize,
+    closure: &[usize],
+    graph: &SerializedUnitGraph,
+    host: &str,
+    language_units: &HashSet<usize>,
+) -> HashSet<usize> {
+    let mut keep = HashSet::new();
+    let root = &graph.units[root_idx];
+    if unit_role_and_triple(root, host).0 == "host" {
+        keep.insert(root_idx);
+    }
+    for &idx in closure {
+        let unit = &graph.units[idx];
+        if target_kind_str(&unit.target) == "proc-macro" || language_units.contains(&idx) {
+            keep.insert(idx);
+        }
+    }
+    let mut order: Vec<usize> = keep.iter().copied().collect();
+    let mut cursor = 0;
+    while cursor < order.len() {
+        let idx = order[cursor];
+        cursor += 1;
+        for dep in &graph.units[idx].dependencies {
+            let unit = &graph.units[dep.index];
+            if unit.mode == "run-custom-build" || target_kind_str(&unit.target) == "build-script" {
+                continue;
+            }
+            if unit_role_and_triple(unit, host).0 == "host" && keep.insert(dep.index) {
+                order.push(dep.index);
+            }
+        }
+    }
+    keep
+}
+
+fn push_flag_pair(flags: &mut Vec<Value>, flag: &str, value: &str, dedup: bool) {
+    if dedup && flags.iter().any(|entry| entry.as_str() == Some(value)) {
+        return;
+    }
+    flags.push(json!(flag));
+    flags.push(json!(value));
+}
+
+fn apply_resolved_build_script_outputs(
+    projected: &mut Value,
+    unit_idx: usize,
+    unit: &SerializedUnit,
+    graph: &SerializedUnitGraph,
+    host: &str,
+    resolved: &HashMap<usize, ResolvedBuildScript>,
+) -> Result<()> {
+    let mut cfgs = Vec::new();
+    let mut envs = BTreeMap::new();
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    let mut link_search = Vec::new();
+    let mut link_libs = Vec::new();
+    let mut link_args = Vec::new();
+    let mut has_producer = false;
+    let is_bin = target_kind_str(&unit.target) == "binary";
+    let target_name = unit.target.name.as_str();
+
+    for dep in &unit.dependencies {
+        let dep_unit = &graph.units[dep.index];
+        if dep_unit.mode != "run-custom-build" {
+            continue;
+        }
+        let Some(output) = resolved.get(&dep.index) else {
+            bail!(
+                "build script for unit {} was not resolved before source-graph emission",
+                unit_key(dep.index)
+            );
+        };
+        has_producer = true;
+        cfgs.extend(output.cfgs.iter().cloned());
+        for (key, value) in &output.envs {
+            envs.insert(key.clone(), value.clone());
+        }
+        inputs.extend(output.inputs.iter().cloned());
+        outputs.extend(output.outputs.iter().cloned());
+        link_search.extend(output.link_search.iter().cloned());
+        link_libs.extend(output.link_libs.iter().cloned());
+        link_args.extend(output.link_args.iter().cloned());
+        if is_bin {
+            link_args.extend(output.link_arg_bins.iter().cloned());
+            for (bin, arg) in &output.link_arg_bin {
+                if bin == target_name {
+                    link_args.push(arg.clone());
+                }
+            }
+        }
+    }
+
+    if is_bin {
+        let mut visited = vec![unit_idx];
+        let mut cursor = 0;
+        while cursor < visited.len() {
+            let current = visited[cursor];
+            cursor += 1;
+            for dep in &graph.units[current].dependencies {
+                let dep_unit = &graph.units[dep.index];
+                if dep_unit.mode == "run-custom-build" {
+                    if current != unit_idx {
+                        if let Some(output) = resolved.get(&dep.index) {
+                            link_search.extend(output.link_search.iter().cloned());
+                            link_libs.extend(output.link_libs.iter().cloned());
+                        }
+                    }
+                    continue;
+                }
+                if unit_role_and_triple(dep_unit, host).0 == "host"
+                    && target_kind_str(&dep_unit.target) != "build-script"
+                {
+                    continue;
+                }
+                if !visited.contains(&dep.index) {
+                    visited.push(dep.index);
+                }
+            }
+        }
+    }
+
+    if !link_search.is_empty() || !link_libs.is_empty() || !link_args.is_empty() {
+        let rustflags = projected["semantics"]["rustflags"]
+            .as_array_mut()
+            .context("source unit rustflags unavailable")?;
+        for search in &link_search {
+            push_flag_pair(rustflags, "-L", search, true);
+        }
+        for lib in &link_libs {
+            push_flag_pair(rustflags, "-l", lib, true);
+        }
+        for arg in &link_args {
+            push_flag_pair(rustflags, "-C", &format!("link-arg={arg}"), false);
+        }
+    }
+
+    if !has_producer {
+        return Ok(());
+    }
+    cfgs.sort();
+    cfgs.dedup();
+    for atom in &cfgs {
+        push_unit_cfg(projected, atom);
+    }
+    inputs.sort();
+    inputs.dedup();
+    outputs.sort();
+    outputs.dedup();
+    let generator_cfg: Vec<Value> = cfgs.iter().map(|atom| json!(atom)).collect();
+    let generator_env: Vec<Value> = envs
+        .into_iter()
+        .map(|(key, value)| json!({"key": key, "value": value}))
+        .collect();
+    projected["generator"] = json!({
+        "status": "resolved",
+        "name": "cargo-build-script",
+        "inputs": inputs,
+        "outputs": outputs,
+        "cfg": generator_cfg,
+        "env": generator_env,
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_build_scripts(
+    graph: &SerializedUnitGraph,
+    selected_roots: &[usize],
+    host: &str,
+    language_roots: &Path,
+    graph_dir: &Path,
+    out_dir: &Path,
+    request: &PlanRequest,
+    merged_config: &MergedCargoConfig,
+    envs: &[(String, String)],
+    codegen: &TargetCodegen<'_>,
+    compiler_client: &Path,
+    socket: &Path,
+) -> Result<HashMap<usize, ResolvedBuildScript>> {
+    let mut needed: Vec<usize> = Vec::new();
+    for &root_idx in selected_roots {
+        let root_unit = &graph.units[root_idx];
+        if target_kind_str(&root_unit.target) == "build-script" {
+            continue;
+        }
+        for unit_idx in topo_closure(root_idx, graph) {
+            if graph.units[unit_idx].mode == "run-custom-build" && !needed.contains(&unit_idx) {
+                needed.push(unit_idx);
+            }
+        }
+    }
+    if needed.is_empty() {
+        return Ok(HashMap::new());
+    }
+    needed.sort_unstable_by_key(|&idx| unit_key(idx));
+
+    let scripts_dir = out_dir.join("build-scripts");
+    fs::create_dir_all(&scripts_dir)
+        .with_context(|| format!("creating build-script directory {}", scripts_dir.display()))?;
+
+    let mut resolved: HashMap<usize, ResolvedBuildScript> = HashMap::new();
+    while !needed.is_empty() {
+        let mut chosen: Option<(usize, usize)> = None;
+        for (pos, &run_idx) in needed.iter().enumerate() {
+            let run_unit = &graph.units[run_idx];
+            let build_idx = run_unit
+                .dependencies
+                .iter()
+                .find_map(|dep| {
+                    let unit = graph.units.get(dep.index)?;
+                    (unit.mode == "build" && target_kind_str(&unit.target) == "build-script")
+                        .then_some(dep.index)
+                })
+                .with_context(|| {
+                    format!(
+                        "run-custom-build unit {} has no build-script dependency",
+                        unit_key(run_idx)
+                    )
+                })?;
+            let mut ready = true;
+            for unit_idx in topo_closure(build_idx, graph) {
+                if graph.units[unit_idx].mode == "run-custom-build"
+                    && unit_idx != run_idx
+                    && needed.contains(&unit_idx)
+                {
+                    ready = false;
+                    break;
+                }
+            }
+            if ready {
+                chosen = Some((pos, build_idx));
+                break;
+            }
+        }
+        let Some((pos, build_idx)) = chosen else {
+            bail!("build-script dependency cycle among Cargo units");
+        };
+        let run_idx = needed.remove(pos);
+        let run_unit = &graph.units[run_idx];
+        let build_unit = &graph.units[build_idx];
+
+        let manifest_dir = find_manifest_dir(
+            build_unit
+                .target
+                .src_path
+                .as_deref()
+                .context("build-script unit has no source path")?,
+        )?;
+        let work_dir = scripts_dir.join(format!("run-unit-{run_idx}"));
+        if work_dir.exists() {
+            fs::remove_dir_all(&work_dir)
+                .with_context(|| format!("resetting build-script work dir {}", work_dir.display()))?;
+        }
+        let out_subdir = work_dir.join("out");
+        fs::create_dir_all(&out_subdir)
+            .with_context(|| format!("creating OUT_DIR {}", out_subdir.display()))?;
+        let out_subdir = fs::canonicalize(&out_subdir)?;
+        let obj_dir = work_dir.join("obj");
+        fs::create_dir_all(&obj_dir)?;
+
+        let build_graph_dir = graph_dir
+            .join("build-scripts")
+            .join(format!("run-unit-{run_idx}"));
+        fs::create_dir_all(&build_graph_dir)?;
+        let emitted = emit_source_graphs(
+            &[build_idx],
+            graph,
+            host,
+            language_roots,
+            &build_graph_dir,
+            codegen,
+            Some(&resolved),
+            false,
+        )?;
+        let build_graph = emitted
+            .first()
+            .context("build-script source graph was not emitted")?;
+        let image = compile_build_script_graph(
+            compiler_client,
+            socket,
+            request,
+            &build_graph.graph_path,
+            &obj_dir,
+            &work_dir,
+            build_unit,
+        )
+        .await?;
+
+        let consumer = graph
+            .units
+            .iter()
+            .find(|unit| {
+                unit.mode != "run-custom-build"
+                    && unit.dependencies.iter().any(|dep| dep.index == run_idx)
+            })
+            .unwrap_or(run_unit);
+        let (target_triple, _) = unit_role_and_triple(consumer, host);
+        let package = parse_pkg_id(&run_unit.pkg_id)?;
+        let features: Vec<String> = if !run_unit.features.is_empty() {
+            run_unit.features.iter().cloned().collect()
+        } else if !build_unit.features.is_empty() {
+            build_unit.features.iter().cloned().collect()
+        } else {
+            consumer.features.iter().cloned().collect()
+        };
+
+        let stdout_text = execute_build_script(
+            &image,
+            &manifest_dir,
+            &out_subdir,
+            &work_dir,
+            &package,
+            &target_triple,
+            host,
+            build_unit,
+            consumer,
+            &features,
+            merged_config,
+            envs,
+        )
+        .await?;
+
+        let mut inputs = Vec::new();
+        if let Some(src_path) = build_unit.target.src_path.as_deref() {
+            if let Ok(canonical) = fs::canonicalize(src_path) {
+                inputs.push(canonical.display().to_string());
+            }
+        }
+        let output = parse_build_script_outputs(
+            stdout_text.as_bytes(),
+            &out_subdir,
+            inputs,
+        )?;
+        resolved.insert(run_idx, output);
+    }
+    Ok(resolved)
+}
+
+fn find_manifest_dir(crate_root: &Path) -> Result<PathBuf> {
+    let absolute = if crate_root.is_absolute() {
+        crate_root.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(crate_root)
+    };
+    let mut current = absolute
+        .parent()
+        .context("build-script source path has no parent directory")?
+        .to_path_buf();
+    loop {
+        if current.join("Cargo.toml").is_file() {
+            return fs::canonicalize(&current).with_context(|| {
+                format!("resolving package root {}", current.display())
+            });
+        }
+        if !current.pop() {
+            bail!(
+                "no Cargo.toml found above build-script source {}",
+                crate_root.display()
+            );
+        }
+    }
+}
+
+async fn compile_build_script_graph(
+    compiler_client: &Path,
+    socket: &Path,
+    request: &PlanRequest,
+    graph_path: &Path,
+    obj_dir: &Path,
+    work_dir: &Path,
+    build_unit: &SerializedUnit,
+) -> Result<PathBuf> {
+    let mut command = if request.isolated {
+        crate::publish_verify::isolated_command(compiler_client)
+    } else {
+        tokio::process::Command::new(compiler_client)
+    };
+    command.arg("--socket").arg(socket).arg("compile");
+    if build_unit.profile.opt_level == "0" {
+        command.arg("-O0");
+    } else if let Some(level) = request.opt_level.as_deref() {
+        command.arg(format!("-{level}"));
+    }
+    for rule in &request.filter {
+        command.arg("--filter").arg(rule);
+    }
+    if request.timing {
+        command.arg("--timing");
+    }
+    if let Some(device) = request.enzo_device.as_deref() {
+        command.arg(format!("--enzo-device={device}"));
+    }
+    command
+        .arg("--function-objects")
+        .arg(format!("--source-graph={}", graph_path.display()))
+        .arg("--target")
+        .arg(format!("dir={}", obj_dir.display()));
+    let stdout_path = work_dir.join("compile.stdout.log");
+    let stderr_path = work_dir.join("compile.stderr.log");
+    let stdout_file = File::create(&stdout_path)?;
+    let stderr_file = File::create(&stderr_path)?;
+    command
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file));
+    let status = command
+        .status()
+        .await
+        .with_context(|| format!("invoking {} for build script", compiler_client.display()))?;
+    if !status.success() {
+        let diagnostic = first_diagnostic_from_file(&stderr_path)
+            .or_else(|| first_diagnostic_from_file(&stdout_path))
+            .unwrap_or_else(|| "no compiler output".to_owned());
+        bail!("compiling build script failed: {diagnostic}");
+    }
+    let image = find_published_source_image(obj_dir, &stdout_path)
+        .with_context(|| format!("build-script compile produced no source_graph_image for {}", graph_path.display()))?;
+    let dest = work_dir.join("build-script");
+    if dest.exists() {
+        let _ = fs::remove_file(&dest);
+    }
+    fs::copy(&image, &dest)
+        .with_context(|| format!("copying build-script image {}", image.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(dest)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_build_script(
+    image: &Path,
+    manifest_dir: &Path,
+    out_dir: &Path,
+    work_dir: &Path,
+    package: &PackageCoords,
+    target_triple: &str,
+    host: &str,
+    build_unit: &SerializedUnit,
+    consumer: &SerializedUnit,
+    features: &[String],
+    merged_config: &MergedCargoConfig,
+    envs: &[(String, String)],
+) -> Result<String> {
+    let mut command = tokio::process::Command::new(image);
+    command.current_dir(manifest_dir);
+    command.env_clear();
+    for (key, value) in std::env::vars_os() {
+        if let Some(key_str) = key.to_str() {
+            if key_str.starts_with("CARGO_CFG_") || key_str.starts_with("CARGO_FEATURE_") {
+                continue;
+            }
+        }
+        command.env(key, value);
+    }
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    if let Some(value) = &merged_config.build_script_bootstrap {
+        command.env("RUSTC_BOOTSTRAP", value);
+    }
+
+    let (version_base, version_pre) = package
+        .version
+        .split_once('-')
+        .unwrap_or((package.version.as_str(), ""));
+    let mut version_parts = version_base.split('.');
+    let major = version_parts.next().unwrap_or("0");
+    let minor = version_parts.next().unwrap_or("0");
+    let patch = version_parts
+        .next()
+        .unwrap_or("0")
+        .split('+')
+        .next()
+        .unwrap_or("0");
+    let parts: Vec<&str> = target_triple.split('-').collect();
+    let arch = parts.first().copied().unwrap_or("");
+    let vendor = parts.get(1).copied().unwrap_or("");
+    let os = parts.get(2).copied().unwrap_or("");
+    let env_abi = parts.get(3).copied().unwrap_or("");
+    let is_windows = os == "windows";
+    let is_unix = !matches!(os, "windows" | "uefi");
+    let pointer_width = if matches!(
+        arch,
+        "x86" | "i386" | "i586" | "i686" | "arm" | "wasm32" | "riscv32" | "mips" | "powerpc" | "sparc"
+    ) {
+        "32"
+    } else {
+        "64"
+    };
+    let debug_assertions = build_unit.profile.debug_assertions;
+    let profile = if build_unit.profile.opt_level == "0" {
+        "debug"
+    } else {
+        "release"
+    };
+    let manifest_path = manifest_dir.join("Cargo.toml");
+    command
+        .env("OUT_DIR", out_dir)
+        .env("CARGO_MANIFEST_DIR", manifest_dir)
+        .env("CARGO_MANIFEST_PATH", &manifest_path)
+        .env("CARGO_PKG_NAME", &package.name)
+        .env("CARGO_PKG_VERSION", &package.version)
+        .env("CARGO_PKG_VERSION_MAJOR", major)
+        .env("CARGO_PKG_VERSION_MINOR", minor)
+        .env("CARGO_PKG_VERSION_PATCH", patch)
+        .env("CARGO_PKG_VERSION_PRE", version_pre)
+        .env("TARGET", target_triple)
+        .env("HOST", host)
+        .env("PROFILE", profile)
+        .env("OPT_LEVEL", &build_unit.profile.opt_level)
+        .env("DEBUG", if debug_assertions { "true" } else { "false" })
+        .env("NUM_JOBS", "1")
+        .env(
+            "RUSTC",
+            std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()),
+        )
+        .env("RUSTC_WRAPPER", "")
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
+        .env("CARGO_ENCODED_RUSTFLAGS", "")
+        .env("CARGO_CFG_TARGET_ARCH", arch)
+        .env("CARGO_CFG_TARGET_VENDOR", vendor)
+        .env("CARGO_CFG_TARGET_OS", os)
+        .env("CARGO_CFG_TARGET_ENV", env_abi)
+        .env("CARGO_CFG_TARGET_ABI", "")
+        .env("CARGO_CFG_TARGET_ENDIAN", "little")
+        .env("CARGO_CFG_TARGET_POINTER_WIDTH", pointer_width)
+        .env("CARGO_CFG_TARGET_HAS_ATOMIC", "8,16,32,64,128,ptr")
+        .env(
+            "CARGO_CFG_TARGET_FEATURE",
+            if arch == "aarch64" {
+                "neon"
+            } else if arch.starts_with("x86_64") {
+                "fxsr,sse,sse2"
+            } else {
+                ""
+            },
+        )
+        .env(
+            "CARGO_CFG_PANIC",
+            effective_panic_strategy(consumer),
+        );
+    if is_unix {
+        command
+            .env("CARGO_CFG_UNIX", "")
+            .env("CARGO_CFG_TARGET_FAMILY", "unix");
+    }
+    if is_windows {
+        command
+            .env("CARGO_CFG_WINDOWS", "")
+            .env("CARGO_CFG_TARGET_FAMILY", "windows");
+    }
+    let mut feature_keys = BTreeSet::new();
+    for feature in features {
+        let key: String = feature
+            .chars()
+            .map(|ch| if ch == '-' { '_' } else { ch.to_ascii_uppercase() })
+            .collect();
+        if feature_keys.insert(key.clone()) {
+            command.env(format!("CARGO_FEATURE_{key}"), "1");
+        }
+    }
+    command.stdin(Stdio::null());
+    let output = command
+        .output()
+        .await
+        .with_context(|| format!("spawning build script for {}", package.name))?;
+    let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+    let _ = fs::write(work_dir.join("build-script.stdout.log"), &stdout_text);
+    let _ = fs::write(work_dir.join("build-script.stderr.log"), &stderr_text);
+    if !output.status.success() {
+        let status = output
+            .status
+            .code()
+            .map_or_else(|| "signal".to_owned(), |code| code.to_string());
+        let diagnostic = stderr_text
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("no output");
+        bail!(
+            "build script for {} exited with status {status}: {diagnostic}",
+            package.name
+        );
+    }
+    Ok(stdout_text)
+}
+
+fn parse_build_script_outputs(
+    stdout: &[u8],
+    out_dir: &Path,
+    inputs: Vec<String>,
+) -> Result<ResolvedBuildScript> {
+    let mut output = ResolvedBuildScript {
+        inputs,
+        ..ResolvedBuildScript::default()
+    };
+    let mut envs = BTreeMap::new();
+    let text = String::from_utf8_lossy(stdout);
+    for raw in text.lines() {
+        let line = raw.trim_end_matches('\r');
+        let payload = if let Some(rest) = line.strip_prefix("cargo::") {
+            rest
+        } else if let Some(rest) = line.strip_prefix("cargo:") {
+            rest
+        } else {
+            continue;
+        };
+        let Some((key, value)) = payload.split_once('=') else {
+            continue;
+        };
+        match key {
+            "rustc-cfg" => {
+                if !value.is_empty() {
+                    output.cfgs.push(value.to_owned());
+                }
+            }
+            "rustc-env" => {
+                if let Some((env_key, env_value)) = value.split_once('=') {
+                    if !env_key.is_empty() {
+                        envs.insert(env_key.to_owned(), env_value.to_owned());
+                    }
+                }
+            }
+            "rustc-link-lib" => {
+                if !value.is_empty() {
+                    output.link_libs.push(value.to_owned());
+                }
+            }
+            "rustc-link-search" => {
+                if !value.is_empty() {
+                    output.link_search.push(value.to_owned());
+                }
+            }
+            "rustc-link-arg" => {
+                if !value.is_empty() {
+                    output.link_args.push(value.to_owned());
+                }
+            }
+            "rustc-link-arg-bins" => {
+                if !value.is_empty() {
+                    output.link_arg_bins.push(value.to_owned());
+                }
+            }
+            "rustc-link-arg-bin" => {
+                if let Some((bin, arg)) = value.split_once('=') {
+                    if !bin.is_empty() && !arg.is_empty() {
+                        output.link_arg_bin.push((bin.to_owned(), arg.to_owned()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    output.cfgs.sort();
+    output.cfgs.dedup();
+    output.link_libs.sort();
+    output.link_libs.dedup();
+    output.link_search.sort();
+    output.link_search.dedup();
+    envs.insert(
+        "OUT_DIR".to_owned(),
+        out_dir.display().to_string(),
+    );
+    output.envs = envs.into_iter().collect();
+    let mut outputs = Vec::new();
+    collect_rust_outputs(out_dir, &mut outputs)?;
+    outputs.sort();
+    outputs.dedup();
+    output.outputs = outputs;
+    Ok(output)
+}
+
+fn collect_rust_outputs(dir: &Path, outputs: &mut Vec<String>) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.path());
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_rust_outputs(&path, outputs)?;
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            if let Ok(canonical) = fs::canonicalize(&path) {
+                outputs.push(canonical.display().to_string());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn toon_cells(line: &str) -> Result<Vec<String>> {
