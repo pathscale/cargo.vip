@@ -57,6 +57,8 @@ enum Mode {
 #[derive(Debug)]
 pub(super) struct Request {
     mode: Mode,
+    /// The explicitly selected compiler executable.
+    compiler: PathBuf,
     /// Canonical.
     language_roots: PathBuf,
     keep_going: bool,
@@ -434,7 +436,7 @@ fn rules(
 
 /// The stage 0 request, or `None` when this is not `build`/`check` with `--language-roots`
 /// (then nothing here touches the arguments).
-pub(super) fn parse_request(cargo_args: &[String]) -> Result<Option<Request>> {
+pub(super) fn parse_request(cargo_args: &[String], compiler: &Path) -> Result<Option<Request>> {
     let mode = match cargo_args.first().map(String::as_str) {
         Some("build") => Mode::Build,
         Some("check") => Mode::Check,
@@ -448,6 +450,11 @@ pub(super) fn parse_request(cargo_args: &[String]) -> Result<Option<Request>> {
         return Ok(None);
     }
     let cwd = std::env::current_dir().context("getting the current directory")?;
+    let compiler = if compiler.is_absolute() {
+        compiler.to_path_buf()
+    } else {
+        cwd.join(compiler)
+    };
     let mut language_roots = None;
     let mut summary = None;
     let mut n3_plan = None;
@@ -527,6 +534,7 @@ pub(super) fn parse_request(cargo_args: &[String]) -> Result<Option<Request>> {
     }
     Ok(Some(Request {
         mode,
+        compiler,
         language_roots,
         keep_going,
         summary,
@@ -659,6 +667,7 @@ pub(super) async fn execute(
 /// How the driver starts cargo.
 struct Cargo<'a> {
     bin: String,
+    compiler: &'a Path,
     manifest_dir: &'a Path,
     config: &'a [String],
     envs: &'a [(String, String)],
@@ -678,6 +687,7 @@ impl Cargo<'_> {
         tokio::process::Command::new(&self.bin)
             .current_dir(self.manifest_dir)
             .envs(self.envs.iter().cloned())
+            .env("RUSTC", self.compiler)
             .env("RUSTC_WRAPPER", &self.wrapper)
             .env(WRAPPER_ENV, spec)
             .args(self.config)
@@ -741,7 +751,11 @@ fn create(path: &Path) -> Result<fs::File> {
 /// alone, with the stage 0 flags, and `<name>` is accepted exactly when it compiles. The
 /// language crates then see `cfg(<name>)`. No release number is consulted: a compiler is
 /// asked about a feature, not about its age.
-async fn language_features(roots: &Path, logs: &Path) -> Result<Vec<LanguageFeature>> {
+async fn language_features(
+    roots: &Path,
+    logs: &Path,
+    compiler: &Path,
+) -> Result<Vec<LanguageFeature>> {
     let probes = roots.join("probes");
     let mut files = Vec::new();
     match fs::read_dir(&probes) {
@@ -759,7 +773,6 @@ async fn language_features(roots: &Path, logs: &Path) -> Result<Vec<LanguageFeat
         Err(error) => return Err(error).with_context(|| format!("reading {}", probes.display())),
     }
     files.sort();
-    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
     let mut features = Vec::with_capacity(files.len());
     let mut report = String::new();
     for file in files {
@@ -768,7 +781,7 @@ async fn language_features(roots: &Path, logs: &Path) -> Result<Vec<LanguageFeat
             .and_then(OsStr::to_str)
             .with_context(|| format!("{} has no UTF-8 name", file.display()))?
             .to_owned();
-        let output = tokio::process::Command::new(&rustc)
+        let output = tokio::process::Command::new(compiler)
             .args([
                 "--crate-name",
                 "probe",
@@ -791,7 +804,7 @@ async fn language_features(roots: &Path, logs: &Path) -> Result<Vec<LanguageFeat
             .env_remove(WRAPPER_ENV)
             .output()
             .await
-            .with_context(|| format!("running `{rustc}` on {}", file.display()))?;
+            .with_context(|| format!("running `{}` on {}", compiler.display(), file.display()))?;
         let accepted = output.status.success();
         let _ = writeln!(
             report,
@@ -809,23 +822,23 @@ async fn language_features(roots: &Path, logs: &Path) -> Result<Vec<LanguageFeat
 }
 
 /// The host triple, from the `host:` line of `rustc -vV`.
-async fn host_triple() -> Result<String> {
-    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
-    let output = tokio::process::Command::new(&rustc)
+async fn host_triple(compiler: &Path) -> Result<String> {
+    let output = tokio::process::Command::new(compiler)
         .arg("-vV")
         .output()
         .await
-        .with_context(|| format!("running `{rustc} -vV`"))?;
+        .with_context(|| format!("running `{} -vV`", compiler.display()))?;
     ensure!(
         output.status.success(),
-        "`{rustc} -vV` exit {}",
+        "`{} -vV` exit {}",
+        compiler.display(),
         exit_text(output.status)
     );
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .find_map(|line| line.strip_prefix("host: "))
         .map(|host| host.trim().to_owned())
-        .with_context(|| format!("`{rustc} -vV` printed no `host:` line"))
+        .with_context(|| format!("`{} -vV` printed no `host:` line", compiler.display()))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -853,9 +866,16 @@ async fn drive(request: &Request, config: &[String], envs: &[(String, String)]) 
             .context("starting the N3 collector with Bun")?;
         return Ok(status.code().unwrap_or(1));
     }
-    let host = host_triple().await?;
+    let host = host_triple(&request.compiler).await?;
+    let mut graph_envs = envs.to_vec();
+    graph_envs.retain(|(name, _)| name != "RUSTC");
+    graph_envs.push((
+        "RUSTC".to_owned(),
+        request.compiler.to_string_lossy().into_owned(),
+    ));
     let cargo = Cargo {
         bin: std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()),
+        compiler: &request.compiler,
         manifest_dir: &manifest_dir,
         config,
         envs,
@@ -868,7 +888,7 @@ async fn drive(request: &Request, config: &[String], envs: &[(String, String)]) 
         &cargo.bin,
         &manifest_dir,
         config,
-        envs,
+        &graph_envs,
         &request.graph_args(),
         None,
     )
@@ -911,7 +931,8 @@ async fn drive(request: &Request, config: &[String], envs: &[(String, String)]) 
     }
     let lang_stdout = logs.join(format!("{label}-lang.stdout"));
     let lang_log = logs.join(format!("{label}-lang.log"));
-    let features = language_features(&request.language_roots, &logs).await?;
+    let features =
+        language_features(&request.language_roots, &logs, &request.compiler).await?;
     let unpinned = WrapperSpec {
         observation_log: None,
         roots: request.language_roots.clone(),

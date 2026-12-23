@@ -21,6 +21,7 @@ fn args() -> Args {
         token: Vec::new(),
         serve: false,
         build_driver: None,
+        compiler: None,
         cargo_args: Vec::new(),
     }
 }

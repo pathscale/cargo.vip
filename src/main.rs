@@ -52,10 +52,15 @@ async fn run() -> Result<()> {
         .init();
 
     let mut args = cli::parse_args();
+    if args.build_driver.is_none() && args.compiler.as_deref().is_some_and(cli::is_ekors) {
+        args.build_driver = args.compiler.clone();
+    }
     cli::validate_build_driver_request(&args)?;
+    cli::validate_compiler_request(&args)?;
     if cleanup::run(&args)? {
         return Ok(());
     }
+    cli::require_explicit_compiler(&args)?;
     let plan_request =
         if args.build_driver.is_none() && args.cargo_args.first().is_some_and(|a| a == "plan") {
             if args.serve {
@@ -65,10 +70,18 @@ async fn run() -> Result<()> {
         } else {
             None
         };
-    // `cargo vip build|check --language-roots <DIR>` is the stage 0 build (src/stage0.rs).
+    // `cargo vip --compiler <PATH> build|check --language-roots <DIR>` is the empty-sysroot
+    // build (src/stage0.rs). It runs only when a compiler was named explicitly.
+    let stage0_compiler = args
+        .compiler
+        .as_deref()
+        .filter(|compiler| !cli::is_ekors(compiler));
     let stage0_request = if args.build_driver.is_none() {
-        stage0::parse_request(&args.cargo_args)
-            .unwrap_or_else(|error| std::process::exit(stage0::refused(&error)))
+        match stage0_compiler {
+            Some(compiler) => stage0::parse_request(&args.cargo_args, compiler)
+                .unwrap_or_else(|error| std::process::exit(stage0::refused(&error))),
+            None => None,
+        }
     } else {
         None
     };

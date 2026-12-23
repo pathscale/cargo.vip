@@ -1,7 +1,7 @@
 use crate::{publish, registry::index_env};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
@@ -66,10 +66,54 @@ pub(super) struct Args {
     #[arg(long, env = "CARGO_VIP_BUILD_DRIVER", value_name = "EXECUTABLE")]
     pub(super) build_driver: Option<PathBuf>,
 
+    /// Explicit compiler executable for `build`, `check`, `test`, and `run`.
+    ///
+    /// There is no implicit default compiler. `CARGO_VIP_COMPILER` is the environment equivalent.
+    #[arg(long, env = "CARGO_VIP_COMPILER", value_name = "PATH")]
+    pub(super) compiler: Option<PathBuf>,
+
     /// The cargo invocation to wrap, e.g. `cargo vip build --release`.
 
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub(super) cargo_args: Vec<String>,
+}
+
+/// True when the selected compiler is the ekors build driver.
+pub(super) fn is_ekors(path: &Path) -> bool {
+    path.file_stem().and_then(std::ffi::OsStr::to_str) == Some("ekors")
+}
+
+/// Validate the explicit compiler selection.
+pub(super) fn validate_compiler_request(args: &Args) -> Result<()> {
+    let Some(compiler) = &args.compiler else {
+        return Ok(());
+    };
+    if compiler.as_os_str().is_empty() {
+        bail!("--compiler must name an executable");
+    }
+    if args.serve {
+        bail!("--compiler cannot be combined with --serve");
+    }
+    Ok(())
+}
+
+/// Build, check, test and run must select a compiler or build driver explicitly.
+pub(super) fn require_explicit_compiler(args: &Args) -> Result<()> {
+    if args.serve {
+        return Ok(());
+    }
+    let Some(command) = args.cargo_args.first().map(String::as_str) else {
+        return Ok(());
+    };
+    if !matches!(command, "build" | "check" | "test" | "run") {
+        return Ok(());
+    }
+    if args.build_driver.is_some() || args.compiler.is_some() {
+        return Ok(());
+    }
+    bail!(
+        "`cargo vip {command}` requires an explicit compiler: pass --compiler <PATH> or --build-driver <PATH> (or set CARGO_VIP_COMPILER or CARGO_VIP_BUILD_DRIVER); refusing to default to stage0/rustc or plain cargo"
+    )
 }
 
 /// Do not silently send a non-build command back to Cargo when a build driver is selected.
@@ -273,6 +317,7 @@ pub(super) async fn run_child(
     config: &[String],
     envs: Vec<(String, String)>,
 ) -> Result<std::process::ExitStatus> {
+    require_explicit_compiler(args)?;
     // `--config` rather than `.cargo/config.toml`, so wrapping a build edits no
     // file and leaves nothing behind.
     //
@@ -292,6 +337,15 @@ pub(super) async fn run_child(
             .status()
             .await
             .with_context(|| format!("running configured build driver `{}`", driver.display()))
+    } else if let Some(compiler) = &args.compiler {
+        tokio::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
+            .envs(envs)
+            .env("RUSTC", compiler)
+            .args(config)
+            .args(&args.cargo_args)
+            .status()
+            .await
+            .with_context(|| format!("running cargo with compiler `{}`", compiler.display()))
     } else {
         tokio::process::Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
             .envs(envs)
