@@ -3511,6 +3511,14 @@ async fn execute_build_script(
     merged_config: &MergedCargoConfig,
     envs: &[(String, String)],
 ) -> Result<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = tokio::process::Command::new("codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(image)
+            .output()
+            .await;
+    }
     let mut command = tokio::process::Command::new(image);
     command.current_dir(manifest_dir);
     command.env_clear();
