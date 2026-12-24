@@ -3307,6 +3307,7 @@ async fn resolve_build_scripts(
         .with_context(|| format!("creating build-script directory {}", scripts_dir.display()))?;
 
     let mut resolved: HashMap<usize, ResolvedBuildScript> = HashMap::new();
+    let mut compiled_build_images: BTreeMap<usize, PathBuf> = BTreeMap::new();
     while !needed.is_empty() {
         let mut chosen: Option<(usize, usize)> = None;
         for (pos, &run_idx) in needed.iter().enumerate() {
@@ -3363,36 +3364,42 @@ async fn resolve_build_scripts(
         fs::create_dir_all(&out_subdir)
             .with_context(|| format!("creating OUT_DIR {}", out_subdir.display()))?;
         let out_subdir = fs::canonicalize(&out_subdir)?;
-        let obj_dir = work_dir.join("obj");
-        fs::create_dir_all(&obj_dir)?;
+        let image = if let Some(existing) = compiled_build_images.get(&build_idx) {
+            existing.clone()
+        } else {
+            let obj_dir = work_dir.join("obj");
+            fs::create_dir_all(&obj_dir)?;
 
-        let build_graph_dir = graph_dir
-            .join("build-scripts")
-            .join(format!("run-unit-{run_idx}"));
-        fs::create_dir_all(&build_graph_dir)?;
-        let emitted = emit_source_graphs(
-            &[build_idx],
-            graph,
-            host,
-            language_roots,
-            &build_graph_dir,
-            codegen,
-            Some(&resolved),
-            false,
-        )?;
-        let build_graph = emitted
-            .first()
-            .context("build-script source graph was not emitted")?;
-        let image = compile_build_script_graph(
-            compiler_client,
-            socket,
-            request,
-            &build_graph.graph_path,
-            &obj_dir,
-            &work_dir,
-            build_unit,
-        )
-        .await?;
+            let build_graph_dir = graph_dir
+                .join("build-scripts")
+                .join(format!("run-unit-{run_idx}"));
+            fs::create_dir_all(&build_graph_dir)?;
+            let emitted = emit_source_graphs(
+                &[build_idx],
+                graph,
+                host,
+                language_roots,
+                &build_graph_dir,
+                codegen,
+                Some(&resolved),
+                false,
+            )?;
+            let build_graph = emitted
+                .first()
+                .context("build-script source graph was not emitted")?;
+            let built = compile_build_script_graph(
+                compiler_client,
+                socket,
+                request,
+                &build_graph.graph_path,
+                &obj_dir,
+                &work_dir,
+                build_unit,
+            )
+            .await?;
+            compiled_build_images.insert(build_idx, built.clone());
+            built
+        };
 
         let consumer = graph
             .units
