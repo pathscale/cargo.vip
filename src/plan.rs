@@ -1399,6 +1399,7 @@ pub(super) async fn execute_configured_plan(
                 .out_dir
                 .as_deref()
                 .context("--out-dir is required when --compile-with is used")?;
+            let bs_start = std::time::Instant::now();
             let resolved_build_scripts = resolve_build_scripts(
                 &graph,
                 &selected_roots,
@@ -1414,6 +1415,9 @@ pub(super) async fn execute_configured_plan(
                 &socket,
             )
             .await?;
+            let build_scripts_ms = bs_start.elapsed().as_millis();
+            let build_scripts_count = resolved_build_scripts.len();
+            let emit_start = std::time::Instant::now();
             let emitted = emit_source_graphs(
                 &selected_roots,
                 &graph,
@@ -1424,6 +1428,8 @@ pub(super) async fn execute_configured_plan(
                 Some(&resolved_build_scripts),
                 true,
             )?;
+            let emit_graphs_ms = emit_start.elapsed().as_millis();
+            let compile_start = std::time::Instant::now();
             compile_emitted_graphs(
                 compiler_client,
                 &socket,
@@ -1433,6 +1439,12 @@ pub(super) async fn execute_configured_plan(
                 &emitted,
             )
             .await?;
+            let compile_roots_ms = compile_start.elapsed().as_millis();
+            let total_ms = build_scripts_ms + emit_graphs_ms + compile_roots_ms;
+            println!("phase-timing build_scripts_ms={build_scripts_ms} count={build_scripts_count}");
+            println!("phase-timing emit_graphs_ms={emit_graphs_ms}");
+            println!("phase-timing compile_roots_ms={compile_roots_ms} roots={}", emitted.len());
+            println!("phase-timing total_exec_ms={total_ms}");
         } else {
             emit_source_graphs(
                 &selected_roots,
