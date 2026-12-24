@@ -3309,8 +3309,8 @@ async fn resolve_build_scripts(
     let mut resolved: HashMap<usize, ResolvedBuildScript> = HashMap::new();
     let mut compiled_build_images: BTreeMap<usize, PathBuf> = BTreeMap::new();
     while !needed.is_empty() {
-        let mut chosen: Option<(usize, usize)> = None;
-        for (pos, &run_idx) in needed.iter().enumerate() {
+        let mut ready_wave: Vec<(usize, usize)> = Vec::new();
+        for &run_idx in &needed {
             let run_unit = &graph.units[run_idx];
             let build_idx = run_unit
                 .dependencies
@@ -3337,124 +3337,173 @@ async fn resolve_build_scripts(
                 }
             }
             if ready {
-                chosen = Some((pos, build_idx));
-                break;
+                ready_wave.push((run_idx, build_idx));
             }
         }
-        let Some((pos, build_idx)) = chosen else {
+        if ready_wave.is_empty() {
             bail!("build-script dependency cycle among Cargo units");
-        };
-        let run_idx = needed.remove(pos);
-        let run_unit = &graph.units[run_idx];
-        let build_unit = &graph.units[build_idx];
-
-        let manifest_dir = find_manifest_dir(
-            build_unit
-                .target
-                .src_path
-                .as_deref()
-                .context("build-script unit has no source path")?,
-        )?;
-        let work_dir = scripts_dir.join(format!("run-unit-{run_idx}"));
-        if work_dir.exists() {
-            fs::remove_dir_all(&work_dir)
-                .with_context(|| format!("resetting build-script work dir {}", work_dir.display()))?;
         }
-        let out_subdir = work_dir.join("out");
-        fs::create_dir_all(&out_subdir)
-            .with_context(|| format!("creating OUT_DIR {}", out_subdir.display()))?;
-        let out_subdir = fs::canonicalize(&out_subdir)?;
-        let image = if let Some(existing) = compiled_build_images.get(&build_idx) {
-            existing.clone()
-        } else {
-            let obj_dir = work_dir.join("obj");
-            fs::create_dir_all(&obj_dir)?;
+        let wave_run_set: HashSet<usize> = ready_wave.iter().map(|&(run_idx, _)| run_idx).collect();
+        needed.retain(|idx| !wave_run_set.contains(idx));
 
-            let build_graph_dir = graph_dir
-                .join("build-scripts")
-                .join(format!("run-unit-{run_idx}"));
-            fs::create_dir_all(&build_graph_dir)?;
-            let emitted = emit_source_graphs(
-                &[build_idx],
-                graph,
-                host,
-                language_roots,
-                &build_graph_dir,
-                codegen,
-                Some(&resolved),
-                false,
+        // Phase 1: Prepare work dirs and compile all distinct missing build scripts in this wave concurrently.
+        let mut wave_meta: Vec<(usize, usize, PathBuf, PathBuf, PathBuf)> =
+            Vec::with_capacity(ready_wave.len());
+        let mut seen_compile_build_idxs: HashSet<usize> = HashSet::new();
+        let mut compile_tasks: tokio::task::JoinSet<Result<(usize, PathBuf)>> =
+            tokio::task::JoinSet::new();
+
+        for &(run_idx, build_idx) in &ready_wave {
+            let build_unit = &graph.units[build_idx];
+            let manifest_dir = find_manifest_dir(
+                build_unit
+                    .target
+                    .src_path
+                    .as_deref()
+                    .context("build-script unit has no source path")?,
             )?;
-            let build_graph = emitted
-                .first()
-                .context("build-script source graph was not emitted")?;
-            let built = compile_build_script_graph(
-                compiler_client,
-                socket,
-                request,
-                &build_graph.graph_path,
-                &obj_dir,
-                &work_dir,
-                build_unit,
-            )
-            .await?;
-            #[cfg(target_os = "macos")]
+            let work_dir = scripts_dir.join(format!("run-unit-{run_idx}"));
+            if work_dir.exists() {
+                fs::remove_dir_all(&work_dir).with_context(|| {
+                    format!("resetting build-script work dir {}", work_dir.display())
+                })?;
+            }
+            let out_subdir = work_dir.join("out");
+            fs::create_dir_all(&out_subdir)
+                .with_context(|| format!("creating OUT_DIR {}", out_subdir.display()))?;
+            let out_subdir = fs::canonicalize(&out_subdir)?;
+
+            if !compiled_build_images.contains_key(&build_idx)
+                && seen_compile_build_idxs.insert(build_idx)
             {
-                let _ = tokio::process::Command::new("codesign")
-                    .args(["--force", "--sign", "-"])
-                    .arg(&built)
-                    .output()
-                    .await;
+                let obj_dir = work_dir.join("obj");
+                fs::create_dir_all(&obj_dir)?;
+
+                let build_graph_dir = graph_dir
+                    .join("build-scripts")
+                    .join(format!("run-unit-{run_idx}"));
+                fs::create_dir_all(&build_graph_dir)?;
+                let emitted = emit_source_graphs(
+                    &[build_idx],
+                    graph,
+                    host,
+                    language_roots,
+                    &build_graph_dir,
+                    codegen,
+                    Some(&resolved),
+                    false,
+                )?;
+                let build_graph = emitted
+                    .first()
+                    .context("build-script source graph was not emitted")?;
+                let graph_path = build_graph.graph_path.clone();
+                let (command, stdout_path, stderr_path) = prepare_compile_build_script_command(
+                    compiler_client,
+                    socket,
+                    request,
+                    &graph_path,
+                    &obj_dir,
+                    &work_dir,
+                    build_unit,
+                )?;
+                let compiler_client_owned = compiler_client.to_path_buf();
+                let work_dir_owned = work_dir.clone();
+                compile_tasks.spawn(async move {
+                    let built = finish_compile_build_script(
+                        command,
+                        &compiler_client_owned,
+                        &graph_path,
+                        &obj_dir,
+                        &work_dir_owned,
+                        &stdout_path,
+                        &stderr_path,
+                    )
+                    .await?;
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = tokio::process::Command::new("codesign")
+                            .args(["--force", "--sign", "-"])
+                            .arg(&built)
+                            .output()
+                            .await;
+                    }
+                    Ok((build_idx, built))
+                });
             }
-            compiled_build_images.insert(build_idx, built.clone());
-            built
-        };
-
-        let consumer = graph
-            .units
-            .iter()
-            .find(|unit| {
-                unit.mode != "run-custom-build"
-                    && unit.dependencies.iter().any(|dep| dep.index == run_idx)
-            })
-            .unwrap_or(run_unit);
-        let (_, target_triple) = unit_role_and_triple(consumer, host);
-        let package = parse_pkg_id(&run_unit.pkg_id)?;
-        let features: Vec<String> = if !run_unit.features.is_empty() {
-            run_unit.features.iter().cloned().collect()
-        } else if !build_unit.features.is_empty() {
-            build_unit.features.iter().cloned().collect()
-        } else {
-            consumer.features.iter().cloned().collect()
-        };
-
-        let stdout_text = execute_build_script(
-            &image,
-            &manifest_dir,
-            &out_subdir,
-            &work_dir,
-            &package,
-            &target_triple,
-            host,
-            build_unit,
-            consumer,
-            &features,
-            merged_config,
-            envs,
-        )
-        .await?;
-
-        let mut inputs = Vec::new();
-        if let Some(src_path) = build_unit.target.src_path.as_deref() {
-            if let Ok(canonical) = fs::canonicalize(src_path) {
-                inputs.push(canonical.display().to_string());
-            }
+            wave_meta.push((run_idx, build_idx, manifest_dir, work_dir, out_subdir));
         }
-        let output = parse_build_script_outputs(
-            stdout_text.as_bytes(),
-            &out_subdir,
-            inputs,
-        )?;
-        resolved.insert(run_idx, output);
+
+        while let Some(joined) = compile_tasks.join_next().await {
+            let (build_idx, built) = joined.context("build-script compile task panicked")??;
+            compiled_build_images.insert(build_idx, built);
+        }
+
+        // Phase 2: Execute all ready build scripts in this wave concurrently.
+        let mut exec_tasks: tokio::task::JoinSet<Result<(usize, usize, PathBuf, String)>> =
+            tokio::task::JoinSet::new();
+        for (run_idx, build_idx, manifest_dir, work_dir, out_subdir) in wave_meta {
+            let run_unit = &graph.units[run_idx];
+            let build_unit = &graph.units[build_idx];
+            let image = compiled_build_images
+                .get(&build_idx)
+                .with_context(|| format!("missing compiled build script image for unit {build_idx}"))?;
+
+            let consumer = graph
+                .units
+                .iter()
+                .find(|unit| {
+                    unit.mode != "run-custom-build"
+                        && unit.dependencies.iter().any(|dep| dep.index == run_idx)
+                })
+                .unwrap_or(run_unit);
+            let (_, target_triple) = unit_role_and_triple(consumer, host);
+            let package = parse_pkg_id(&run_unit.pkg_id)?;
+            let features: Vec<String> = if !run_unit.features.is_empty() {
+                run_unit.features.iter().cloned().collect()
+            } else if !build_unit.features.is_empty() {
+                build_unit.features.iter().cloned().collect()
+            } else {
+                consumer.features.iter().cloned().collect()
+            };
+
+            let command = prepare_build_script_command(
+                image,
+                &manifest_dir,
+                &out_subdir,
+                &package,
+                &target_triple,
+                host,
+                build_unit,
+                consumer,
+                &features,
+                merged_config,
+                envs,
+            );
+            let package_name = package.name.clone();
+            exec_tasks.spawn(async move {
+                let stdout_text =
+                    run_prepared_build_script(command, &work_dir, &package_name).await?;
+                Ok((run_idx, build_idx, out_subdir, stdout_text))
+            });
+        }
+
+        while let Some(joined) = exec_tasks.join_next().await {
+            let (run_idx, build_idx, out_subdir, stdout_text) =
+                joined.context("build-script execution task panicked")??;
+            let build_unit = &graph.units[build_idx];
+            let mut inputs = Vec::new();
+            if let Some(src_path) = build_unit.target.src_path.as_deref() {
+                if let Ok(canonical) = fs::canonicalize(src_path) {
+                    inputs.push(canonical.display().to_string());
+                }
+            }
+            let output = parse_build_script_outputs(
+                stdout_text.as_bytes(),
+                &out_subdir,
+                inputs,
+            )?;
+            resolved.insert(run_idx, output);
+        }
     }
     Ok(resolved)
 }
@@ -3484,7 +3533,7 @@ fn find_manifest_dir(crate_root: &Path) -> Result<PathBuf> {
     }
 }
 
-async fn compile_build_script_graph(
+fn prepare_compile_build_script_command(
     compiler_client: &Path,
     socket: &Path,
     request: &PlanRequest,
@@ -3492,7 +3541,7 @@ async fn compile_build_script_graph(
     obj_dir: &Path,
     work_dir: &Path,
     build_unit: &SerializedUnit,
-) -> Result<PathBuf> {
+) -> Result<(tokio::process::Command, PathBuf, PathBuf)> {
     let mut command = if request.isolated {
         crate::publish_verify::isolated_command(compiler_client)
     } else {
@@ -3525,17 +3574,29 @@ async fn compile_build_script_graph(
     command
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file));
+    Ok((command, stdout_path, stderr_path))
+}
+
+async fn finish_compile_build_script(
+    mut command: tokio::process::Command,
+    compiler_client: &Path,
+    graph_path: &Path,
+    obj_dir: &Path,
+    work_dir: &Path,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> Result<PathBuf> {
     let status = command
         .status()
         .await
         .with_context(|| format!("invoking {} for build script", compiler_client.display()))?;
     if !status.success() {
-        let diagnostic = first_diagnostic_from_file(&stderr_path)
-            .or_else(|| first_diagnostic_from_file(&stdout_path))
+        let diagnostic = first_diagnostic_from_file(stderr_path)
+            .or_else(|| first_diagnostic_from_file(stdout_path))
             .unwrap_or_else(|| "no compiler output".to_owned());
         bail!("compiling build script failed: {diagnostic}");
     }
-    let image = find_published_source_image(obj_dir, &stdout_path)
+    let image = find_published_source_image(obj_dir, stdout_path)
         .with_context(|| format!("build-script compile produced no source_graph_image for {}", graph_path.display()))?;
     let dest = work_dir.join("build-script");
     if dest.exists() {
@@ -3552,11 +3613,10 @@ async fn compile_build_script_graph(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_build_script(
+fn prepare_build_script_command(
     image: &Path,
     manifest_dir: &Path,
     out_dir: &Path,
-    work_dir: &Path,
     package: &PackageCoords,
     target_triple: &str,
     host: &str,
@@ -3565,7 +3625,7 @@ async fn execute_build_script(
     features: &[String],
     merged_config: &MergedCargoConfig,
     envs: &[(String, String)],
-) -> Result<String> {
+) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(image);
     command.current_dir(manifest_dir);
     command.env_clear();
@@ -3685,10 +3745,18 @@ async fn execute_build_script(
         }
     }
     command.stdin(Stdio::null());
+    command
+}
+
+async fn run_prepared_build_script(
+    mut command: tokio::process::Command,
+    work_dir: &Path,
+    package_name: &str,
+) -> Result<String> {
     let output = command
         .output()
         .await
-        .with_context(|| format!("spawning build script for {}", package.name))?;
+        .with_context(|| format!("spawning build script for {package_name}"))?;
     let stdout_text = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
     let _ = fs::write(work_dir.join("build-script.stdout.log"), &stdout_text);
@@ -3703,8 +3771,7 @@ async fn execute_build_script(
             .find(|line| !line.trim().is_empty())
             .unwrap_or("no output");
         bail!(
-            "build script for {} exited with status {status}: {diagnostic}",
-            package.name
+            "build script for {package_name} exited with status {status}: {diagnostic}",
         );
     }
     Ok(stdout_text)
