@@ -1049,7 +1049,46 @@ pub(super) async fn run_cargo_unit_graph(
             }
         }
     }
+    unify_host_unit_features(&mut graph);
     Ok(graph)
+}
+
+/// Unify additive Cargo features across identical Host build units (same `pkg_id`, target,
+/// `opt_level`, `debug_assertions`, `overflow_checks`, and `panic` mode) so proc-macro and
+/// build-script dependencies like `syn` compile once and hit `ekod`'s shared cache across every
+/// host unit in the workspace.
+fn unify_host_unit_features(graph: &mut SerializedUnitGraph) {
+    let mut groups: BTreeMap<
+        (String, String, Vec<String>, String, bool, bool, Option<String>),
+        Vec<usize>,
+    > = BTreeMap::new();
+    for (idx, unit) in graph.units.iter().enumerate() {
+        if unit.platform.is_none() && unit.mode == "build" {
+            let key = (
+                unit.pkg_id.clone(),
+                unit.target.name.clone(),
+                unit.target.kind.clone(),
+                unit.profile.opt_level.clone(),
+                unit.profile.debug_assertions,
+                unit.profile.overflow_checks,
+                unit.profile.panic.clone(),
+            );
+            groups.entry(key).or_default().push(idx);
+        }
+    }
+    for indices in groups.into_values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let mut unified: BTreeSet<String> = BTreeSet::new();
+        for &idx in &indices {
+            unified.extend(graph.units[idx].features.iter().cloned());
+        }
+        let unified_vec: Vec<String> = unified.into_iter().collect();
+        for &idx in &indices {
+            graph.units[idx].features = unified_vec.clone();
+        }
+    }
 }
 
 /// Native eko-plan selects packages. Apply Cargo's binary selectors to its roots.
