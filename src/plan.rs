@@ -1063,7 +1063,7 @@ fn unify_host_unit_features(graph: &mut SerializedUnitGraph) {
         Vec<usize>,
     > = BTreeMap::new();
     for (idx, unit) in graph.units.iter().enumerate() {
-        if unit.platform.is_none() && unit.mode == "build" {
+        if unit.platform.is_none() && unit.mode.eq_ignore_ascii_case("build") {
             let key = (
                 unit.pkg_id.clone(),
                 unit.target.name.clone(),
@@ -1238,6 +1238,7 @@ pub(super) async fn run_eko_unit_graph(
         "invalid configured Cargo unit graph"
     );
     selection.apply(&mut graph)?;
+    unify_host_unit_features(&mut graph);
     Ok(graph)
 }
 
