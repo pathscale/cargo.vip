@@ -981,8 +981,9 @@ async fn drive(request: &Request, config: &[String], envs: &[(String, String)]) 
             exit_text(status),
             log.display()
         );
+        let target = flag_value(&request.cargo_args, "--target").unwrap_or(host.as_str());
         println!(
-            "{PREFIX}: {label} built for {host} against the empty sysroot; logs in {}",
+            "{PREFIX}: {label} built for {target} against the empty sysroot; logs in {}",
             logs.display()
         );
         return Ok(0);
