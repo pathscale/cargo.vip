@@ -45,7 +45,7 @@ pub(super) struct Args {
     #[arg(long, env = "CARGO_VIP_KEY_SECRET", hide_env_values = true)]
     pub(super) key_secret: Option<String>,
 
-    /// Registry tokens, in precedence order.
+    /// Registry tokens, in precedence order (set CARGO_VIP_TOKEN manually or via agent-secrets-cli when private crates.vip packages are needed).
     #[arg(
         long = "token",
         env = "CARGO_VIP_TOKEN",

@@ -70,6 +70,33 @@ struct SerializedProfile {
     overflow_checks: bool,
     #[serde(default)]
     panic: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_profile_strip")]
+    strip: Option<String>,
+}
+
+fn deserialize_profile_strip<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    fn extract(v: &serde_json::Value) -> Option<String> {
+        match v {
+            serde_json::Value::String(s) => Some(s.to_ascii_lowercase()),
+            serde_json::Value::Bool(true) => Some("symbols".to_owned()),
+            serde_json::Value::Bool(false) => Some("none".to_owned()),
+            serde_json::Value::Object(map) => {
+                if let Some(inner) = map.get("resolved") {
+                    extract(inner)
+                } else if let Some(inner) = map.get("Named") {
+                    extract(inner)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(extract))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2250,11 +2277,16 @@ fn emit_source_graphs(
             } else {
                 effective_panic_strategy(unit)
             };
-            let rustflags = if panic_strategy == "abort" {
+            let mut rustflags = if panic_strategy == "abort" {
                 vec!["-Cpanic=abort".to_owned()]
             } else {
                 Vec::new()
             };
+            if let Some(strip) = unit.profile.strip.as_deref() {
+                if matches!(strip, "symbols" | "debuginfo" | "none") {
+                    rustflags.push(format!("-Cstrip={strip}"));
+                }
+            }
             let cfg = bootstrap_portable_backend_cfg(&pkg.name, &triple);
             let mut projected = json!({
                 "key": key,

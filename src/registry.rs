@@ -123,8 +123,7 @@ pub(super) fn stored_token_source(
             })
         }
         ([], None) => bail!(
-            "not logged in: run `cargo vip login` or set CARGO_VIP_TOKEN, or pass \
-             --key-id/--key-secret with --bucket to use a key directly\n{LOGIN_HINT}"
+            "Not logged in: run cargo vip login or set CARGO_VIP_TOKEN manually or via agent-secrets-cli"
         ),
         _ => bail!(
             "more than one registry token is stored; set [registries.{registry}].index \
@@ -303,7 +302,8 @@ pub(super) fn select_active_registries(
         // Cargo already has an effective non-private VIP index; leave it alone.
         Ok((Vec::new(), None))
     } else {
-        Ok((vec![("vip".to_owned(), None)], None))
+        // Default to open-source mode when no private crates.vip registry is configured or requested.
+        Ok((Vec::new(), None))
     }
 }
 
